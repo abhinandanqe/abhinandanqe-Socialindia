@@ -82,6 +82,16 @@ jobs:
             touch .env.example
           fi
 
+      - name: Ensure google-services.json Exists in app/
+        run: |
+          if [ ! -f app/google-services.json ] && [ -f google-services.json ]; then
+            cp google-services.json app/google-services.json
+            echo "Copied root google-services.json into app/google-services.json"
+          elif [ ! -f app/google-services.json ] && [ -f app/Socialindia ]; then
+            cp app/Socialindia app/google-services.json
+            echo "Copied app/Socialindia into app/google-services.json"
+          fi
+
       - name: Extract App Version Metadata
         id: app_meta
         run: |
