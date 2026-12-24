@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Redirecting — Social India</title>
+  <script>
+    (function () {
+      var target = window.location.pathname + window.location.search + window.location.hash;
+      sessionStorage.setItem("si_spa_redirect", target);
+      var root = window.location.pathname.indexOf("/Socialindia-/") === 0 ? "/Socialindia-/" : "/";
+      window.location.replace(root);
+    })();
+  </script>
+</head>
+<body>Redirecting to Social India...</body>
+</html>

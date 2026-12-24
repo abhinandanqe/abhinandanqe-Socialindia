@@ -1,0 +1,289 @@
+package com.example.repository
+
+import android.util.Log
+import com.example.model.RepositoryManager
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+data class ReferralConfig(
+    val isEnabled: Boolean = true,
+    val referrerRewardCoins: Long = 250L,
+    val refereeBonusCoins: Long = 150L,
+    val dailyReferralLimit: Int = 50,
+    val bannerTitle: String = "2027 Refer & Earn — Boosted Coins",
+    val bannerSubtitle: String = "Share the official GitHub app download link & code — earn 250 Coins per invite!",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class ReferralClaim(
+    val id: String = "",
+    val referrerId: String = "",
+    val referrerUsername: String = "",
+    val refereeId: String = "",
+    val refereeUsername: String = "",
+    val refereeAvatarUrl: String = "",
+    val referralCode: String = "",
+    val referrerCoins: Long = 0L,
+    val refereeCoins: Long = 0L,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class UserReferralStats(
+    val userId: String = "",
+    val referralCode: String = "",
+    val referredByCode: String = "",
+    val totalReferrals: Int = 0,
+    val totalCoinsEarned: Long = 0L,
+    val claimedMilestones: List<Int> = emptyList(),
+    val currentCoins: Long = 0L
+)
+
+data class ReferralLeaderboardEntry(
+    val userId: String = "",
+    val username: String = "",
+    val avatarUrl: String = "",
+    val totalReferrals: Int = 0,
+    val totalCoinsEarned: Long = 0L
+)
+
+data class ReferralMilestone(
+    val requiredInvites: Int,
+    val bonusCoins: Long,
+    val tierTitle: String,
+    val badgeColorHex: Long
+)
+
+object ReferralRepository {
+    private const val SETTINGS_COLLECTION = "admin_settings"
+    private const val SETTINGS_DOC = "referral_config"
+    private const val CODES_COLLECTION = "referral_codes"
+    private const val CLAIMS_COLLECTION = "referral_claims"
+
+    const val OFFICIAL_GITHUB_RELEASE_URL = "https://github.com/abhinandanqe/Socialindia-/releases/latest"
+
+    fun buildOfficialGitHubReferralLink(referralCode: String): String {
+        val code = referralCode.trim().uppercase(Locale.US)
+        return "https://github.com/abhinandanqe/Socialindia-/releases/latest?ref=$code"
+    }
+
+    fun buildReferralShareMessage(referralCode: String, refereeBonusCoins: Long): String {
+        val code = referralCode.trim().uppercase(Locale.US)
+        val link = OFFICIAL_GITHUB_RELEASE_URL
+        return "Join Social India 2027! Download the official Android APK from GitHub ($link) and enter my referral code $code in Refer & Earn to get +$refereeBonusCoins Social Coins + 1 Jan 2027 New Year Bonus!"
+    }
+
+    val defaultMilestones = listOf(
+        ReferralMilestone(3, 500L, "Bronze Promoter", 0xFFCD7F32),
+        ReferralMilestone(10, 2000L, "Silver Connector", 0xFFC0C0C0),
+        ReferralMilestone(25, 6000L, "Gold Creator", 0xFFFFD700),
+        ReferralMilestone(50, 15000L, "India 2027 Ambassador", 0xFF00E5FF)
+    )
+
+    fun listenReferralConfig(): Flow<ReferralConfig> = callbackFlow {
+        val listener = RepositoryManager.firestore.collection(SETTINGS_COLLECTION)
+            .document(SETTINGS_DOC)
+            .addSnapshotListener { snap, err ->
+                if (err != null) return@addSnapshotListener
+                if (snap != null && snap.exists()) {
+                    trySend(
+                        ReferralConfig(
+                            isEnabled = snap.getBoolean("isEnabled") ?: true,
+                            referrerRewardCoins = (snap.getLong("referrerRewardCoins") ?: 250L).coerceAtLeast(250L),
+                            refereeBonusCoins = (snap.getLong("refereeBonusCoins") ?: 150L).coerceAtLeast(150L),
+                            dailyReferralLimit = (snap.getLong("dailyReferralLimit") ?: 50L).toInt().coerceAtLeast(50),
+                            bannerTitle = snap.getString("bannerTitle") ?: "2027 Refer & Earn — Boosted Coins",
+                            bannerSubtitle = snap.getString("bannerSubtitle") ?: "Share the official GitHub app download link & code — earn 250 Coins per invite!",
+                            updatedAt = snap.getLong("updatedAt") ?: System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    trySend(ReferralConfig())
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun saveReferralConfig(config: ReferralConfig): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val data = mapOf(
+                "isEnabled" to config.isEnabled,
+                "referrerRewardCoins" to config.referrerRewardCoins.coerceIn(0L, 100_000L),
+                "refereeBonusCoins" to config.refereeBonusCoins.coerceIn(0L, 100_000L),
+                "dailyReferralLimit" to config.dailyReferralLimit.coerceIn(1, 500),
+                "bannerTitle" to config.bannerTitle.trim().ifEmpty { "Invite Friends, Earn Social Coins" },
+                "bannerSubtitle" to config.bannerSubtitle.trim().ifEmpty { "Share your unique code and earn instant coin rewards!" },
+                "updatedAt" to System.currentTimeMillis()
+            )
+            RepositoryManager.firestore.collection(SETTINGS_COLLECTION)
+                .document(SETTINGS_DOC)
+                .set(data, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("ReferralRepo", "Failed to save referral config", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getOrCreateUserReferralStats(userId: String): UserReferralStats = withContext(Dispatchers.IO) {
+        if (userId.isBlank()) return@withContext UserReferralStats()
+        try {
+            val db = RepositoryManager.firestore
+            val userRef = db.collection("users").document(userId)
+            val snap = userRef.get().await()
+
+            val username = snap.getString("username").orEmpty().ifBlank { "USER" }
+            var code = snap.getString("referralCode").orEmpty().trim().uppercase(Locale.US)
+            if (code.isBlank()) {
+                val prefix = username.filter { it.isLetterOrDigit() }.take(4).uppercase(Locale.US).ifBlank { "USER" }
+                val suffix = userId.filter { it.isLetterOrDigit() }.takeLast(4).uppercase(Locale.US)
+                code = "SI-$prefix$suffix"
+                userRef.set(mapOf("referralCode" to code), SetOptions.merge()).await()
+                db.collection(CODES_COLLECTION).document(code).set(
+                    mapOf(
+                        "code" to code,
+                        "userId" to userId,
+                        "username" to username,
+                        "createdAt" to System.currentTimeMillis()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            } else {
+                // Ensure index document exists
+                db.collection(CODES_COLLECTION).document(code).set(
+                    mapOf("code" to code, "userId" to userId, "username" to username),
+                    SetOptions.merge()
+                ).await()
+            }
+
+            val claimed = (snap.get("claimedReferralMilestones") as? List<*>)
+                ?.mapNotNull { (it as? Number)?.toInt() }
+                ?: emptyList()
+
+            UserReferralStats(
+                userId = userId,
+                referralCode = code,
+                referredByCode = snap.getString("referredByCode").orEmpty(),
+                totalReferrals = (snap.getLong("totalReferrals") ?: 0L).toInt(),
+                totalCoinsEarned = snap.getLong("referralCoinsEarned") ?: 0L,
+                claimedMilestones = claimed,
+                currentCoins = snap.getLong("coins") ?: 0L
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("ReferralRepo", "Error getting user referral stats", e)
+            UserReferralStats(userId = userId)
+        }
+    }
+
+    suspend fun redeemReferralCode(
+        currentUserId: String,
+        rawCode: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (currentUserId.isBlank()) return@withContext Result.failure(IllegalStateException("Please sign in first"))
+        val code = rawCode.trim().uppercase(Locale.US)
+        if (code.length < 4) return@withContext Result.failure(IllegalArgumentException("Enter a valid referral code"))
+        ServerWalletClient.redeemReferralCode(code)
+    }
+
+    suspend fun claimMilestoneBonus(userId: String, milestone: ReferralMilestone): Result<Long> = withContext(Dispatchers.IO) {
+        if (userId.isBlank()) return@withContext Result.failure(IllegalStateException("Please sign in first"))
+        ServerWalletClient.claimReferralMilestone(milestone.requiredInvites)
+    }
+
+    fun listenUserReferralClaims(referrerId: String): Flow<List<ReferralClaim>> = callbackFlow {
+        if (referrerId.isBlank()) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        val listener = RepositoryManager.firestore.collection(CLAIMS_COLLECTION)
+            .whereEqualTo("referrerId", referrerId)
+            .limit(40)
+            .addSnapshotListener { snap, err ->
+                if (err != null) return@addSnapshotListener
+                if (snap != null) {
+                    val claims = snap.documents.map { doc ->
+                        ReferralClaim(
+                            id = doc.id,
+                            referrerId = doc.getString("referrerId").orEmpty(),
+                            referrerUsername = doc.getString("referrerUsername").orEmpty(),
+                            refereeId = doc.getString("refereeId").orEmpty(),
+                            refereeUsername = doc.getString("refereeUsername").orEmpty().ifBlank { "Friend" },
+                            refereeAvatarUrl = doc.getString("refereeAvatarUrl").orEmpty(),
+                            referralCode = doc.getString("referralCode").orEmpty(),
+                            referrerCoins = doc.getLong("referrerCoins") ?: 0L,
+                            refereeCoins = doc.getLong("refereeCoins") ?: 0L,
+                            timestamp = doc.getLong("timestamp") ?: 0L
+                        )
+                    }.sortedByDescending { it.timestamp }
+                    trySend(claims)
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    fun listenAllReferralClaimsForAdmin(limit: Long = 50L): Flow<List<ReferralClaim>> = callbackFlow {
+        val listener = RepositoryManager.firestore.collection(CLAIMS_COLLECTION)
+            .orderBy("timestamp", Query.Direction.DESCENDING)
+            .limit(limit)
+            .addSnapshotListener { snap, err ->
+                if (err != null) return@addSnapshotListener
+                if (snap != null) {
+                    val claims = snap.documents.map { doc ->
+                        ReferralClaim(
+                            id = doc.id,
+                            referrerId = doc.getString("referrerId").orEmpty(),
+                            referrerUsername = doc.getString("referrerUsername").orEmpty().ifBlank { "Creator" },
+                            refereeId = doc.getString("refereeId").orEmpty(),
+                            refereeUsername = doc.getString("refereeUsername").orEmpty().ifBlank { "User" },
+                            refereeAvatarUrl = doc.getString("refereeAvatarUrl").orEmpty(),
+                            referralCode = doc.getString("referralCode").orEmpty(),
+                            referrerCoins = doc.getLong("referrerCoins") ?: 0L,
+                            refereeCoins = doc.getLong("refereeCoins") ?: 0L,
+                            timestamp = doc.getLong("timestamp") ?: 0L
+                        )
+                    }
+                    trySend(claims)
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun fetchTopReferrers(limit: Long = 10L): List<ReferralLeaderboardEntry> = withContext(Dispatchers.IO) {
+        try {
+            val snap = RepositoryManager.firestore.collection("users")
+                .whereGreaterThan("totalReferrals", 0)
+                .orderBy("totalReferrals", Query.Direction.DESCENDING)
+                .limit(limit)
+                .get()
+                .await()
+            snap.documents.map { doc ->
+                ReferralLeaderboardEntry(
+                    userId = doc.id,
+                    username = doc.getString("username").orEmpty().ifBlank { "Creator" },
+                    avatarUrl = doc.getString("profilePicUrl") ?: doc.getString("avatar_url") ?: "",
+                    totalReferrals = (doc.getLong("totalReferrals") ?: 0L).toInt(),
+                    totalCoinsEarned = doc.getLong("referralCoinsEarned") ?: 0L
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("ReferralRepo", "Top referrers fetch failed: ${e.message}")
+            emptyList()
+        }
+    }
+}

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Official Social India S-ribbon + Play mark (monochrome white for status/lockscreen notifications) -->
+    <path
+        android:pathData="M16.2,6.6C8.6,2.1 5.6,9.7 11.6,11.3C17.6,12.9 14.6,20.5 7.0,16.0"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeColor="#FFFFFF" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M17.4,3.1L21.3,5.2L17.4,7.3Z" />
+</vector>

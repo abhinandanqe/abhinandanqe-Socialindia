@@ -1,0 +1,3313 @@
+package com.example.ui
+
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallMade
+import androidx.compose.material.icons.automirrored.filled.CallMissed
+import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import com.example.model.MessageEntity
+import com.example.model.RepositoryManager
+import com.example.model.User
+import com.example.repository.MediaRepository
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import com.example.utils.bounceClick
+import java.text.SimpleDateFormat
+import java.util.*
+
+data class PendingUpload(
+    val id: String,
+    val uri: Uri,
+    val isVideo: Boolean,
+    val caption: String,
+    val replyToId: String?,
+    val replyToText: String?
+)
+
+private fun formatChatActiveSubtitle(status: String, lastSeenMs: Long): String {
+    if (status.equals("online", ignoreCase = true)) return "Active now"
+    if (lastSeenMs <= 0L) return "Offline"
+    val diffMin = ((System.currentTimeMillis() - lastSeenMs).coerceAtLeast(0L) / 60_000L)
+    return when {
+        diffMin < 1L -> "Active just now"
+        diffMin < 60L -> "Active ${diffMin}m ago"
+        diffMin < 1440L -> "Active ${diffMin / 60L}h ago"
+        diffMin < 2880L -> "Active yesterday"
+        else -> "Active ${diffMin / 1440L}d ago"
+    }
+}
+
+internal data class SharedChatMediaMatch(
+    val postId: String?,
+    val mediaType: String
+)
+
+internal fun extractSharedChatMedia(message: MessageEntity): SharedChatMediaMatch? {
+    val rawText = ChatUpgradeCatalog.stripSystemTags(message.message).trim()
+    val explicitId = message.sharedVideoId?.trim()?.ifEmpty { null }
+    val explicitType = message.mediaType?.trim()?.lowercase().orEmpty()
+
+    if (explicitId != null || explicitType == "shared_reel" || explicitType == "shared_post" || explicitType == "shared_photo") {
+        val inferredType = if (explicitType == "shared_post" || explicitType == "shared_photo") "image" else "video"
+        return SharedChatMediaMatch(
+            postId = explicitId ?: extractSharedMediaIdFromText(rawText),
+            mediaType = inferredType
+        )
+    }
+
+    val lower = rawText.lowercase()
+    val hasSchemeToken = lower.contains("reels://") ||
+        lower.contains("post://") ||
+        lower.contains("socialindia://reel/") ||
+        lower.contains("socialindia://post/")
+    val hasSharedLabel = lower.startsWith("shared a reel") ||
+        lower.startsWith("shared reel") ||
+        lower.startsWith("shared a post") ||
+        lower.startsWith("shared post")
+    val hasUrlPattern = Regex("""https?://[^\s]*[?&](?:video|reel|post)=[A-Za-z0-9_-]+""", RegexOption.IGNORE_CASE).containsMatchIn(rawText) ||
+        Regex("""https?://(?:socialindia[^\s/]*|upload\.app/socialindia)/(?:reel|reels|video|post|p)/[A-Za-z0-9_-]+""", RegexOption.IGNORE_CASE).containsMatchIn(rawText)
+
+    if (!hasSchemeToken && !hasSharedLabel && !hasUrlPattern) return null
+
+    val extractedId = extractSharedMediaIdFromText(rawText)
+    val isPost = explicitType == "shared_post" ||
+        lower.contains("post://") ||
+        lower.contains("socialindia://post/") ||
+        lower.contains("?post=") ||
+        lower.contains("&post=") ||
+        lower.contains("/post/") ||
+        lower.contains("/p/") ||
+        lower.contains("shared a post") ||
+        lower.contains("shared post")
+    return SharedChatMediaMatch(
+        postId = extractedId,
+        mediaType = if (isPost) "image" else "video"
+    )
+}
+
+internal fun extractSharedMediaIdFromText(text: String): String? {
+    val cleanToken: (String) -> String? = { raw ->
+        raw.substringBefore("&")
+            .substringBefore("#")
+            .substringBefore("?")
+            .trimEnd('/', '.', ',', ')', ']')
+            .trim()
+            .ifBlank { null }
+    }
+    Regex("""(?:reels|post|story)://([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.getOrNull(1)?.let { return cleanToken(it) }
+    Regex("""socialindia://(?:reel|post)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.getOrNull(1)?.let { return cleanToken(it) }
+    Regex("""[?&](?:video|reel|post)=([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.getOrNull(1)?.let { return cleanToken(it) }
+    Regex("""https?://(?:socialindia[^\s/]*|upload\.app/socialindia)/(?:reel|reels|video|post|p)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.getOrNull(1)?.let { return cleanToken(it) }
+    return null
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FlagshipChatWindow(
+    currentUserId: String,
+    otherUser: User,
+    messages: List<MessageEntity>,
+    onSendMessage: (text: String, mediaType: String?, mediaUrl: String?, videoDuration: Int, replyToId: String?, replyToText: String?, thumbnailUrl: String?) -> Unit,
+    onDismiss: () -> Unit,
+    onCallClick: (Boolean) -> Unit,
+    onOpenReel: (String) -> Unit = {},
+    onViewProfile: (String) -> Unit = {}
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val mediaRepo = remember { MediaRepository(context) }
+    var resolvedOtherUser by remember(otherUser.id) { mutableStateOf(otherUser) }
+    LaunchedEffect(otherUser) {
+        if (resolvedOtherUser.id != otherUser.id) {
+            resolvedOtherUser = otherUser
+        } else {
+            val bestAvatar = otherUser.avatarUrl.takeIf {
+                it.isNotBlank() && !it.contains("ui-avatars.com", ignoreCase = true)
+            }
+            if (resolvedOtherUser.avatarUrl.isBlank() && !bestAvatar.isNullOrBlank()) {
+                resolvedOtherUser = resolvedOtherUser.copy(avatarUrl = bestAvatar)
+            }
+        }
+    }
+    DisposableEffect(otherUser.id) {
+        val uid = otherUser.id.trim()
+        if (uid.isBlank()) {
+            onDispose { }
+        } else {
+            val registration = RepositoryManager.firestore.collection("users").document(uid)
+                .addSnapshotListener { doc, _ ->
+                    if (doc != null && doc.exists()) {
+                        val rawAvatar = listOfNotNull(
+                            doc.getString("avatarUrl"),
+                            doc.getString("profilePicUrl"),
+                            doc.getString("avatar_url"),
+                            doc.getString("photoUrl"),
+                            doc.getString("profileImageUrl")
+                        ).firstOrNull {
+                            it.isNotBlank() && !it.contains("ui-avatars.com", ignoreCase = true)
+                        } ?: resolvedOtherUser.avatarUrl.takeIf {
+                            it.isNotBlank() && !it.contains("ui-avatars.com", ignoreCase = true)
+                        }.orEmpty()
+                        val resolvedAvatar = if (rawAvatar.isNotBlank()) {
+                            com.example.utils.MediaResolver.resolveImageUrl(rawAvatar).ifBlank { rawAvatar }
+                        } else ""
+                        resolvedOtherUser = resolvedOtherUser.copy(
+                            username = doc.getString("username")?.ifBlank { null } ?: resolvedOtherUser.username,
+                            displayName = doc.getString("displayName")?.ifBlank { null } ?: resolvedOtherUser.displayName,
+                            bio = doc.getString("bio")?.ifBlank { null } ?: resolvedOtherUser.bio,
+                            avatarUrl = resolvedAvatar,
+                            isVerified = doc.getBoolean("isVerified") ?: resolvedOtherUser.isVerified,
+                            verificationStatus = doc.getString("verificationStatus") ?: resolvedOtherUser.verificationStatus,
+                            verificationBadgeUrl = doc.getString("verificationBadgeUrl") ?: resolvedOtherUser.verificationBadgeUrl,
+                            status = doc.getString("status") ?: resolvedOtherUser.status,
+                            lastSeen = doc.getLong("lastSeen") ?: resolvedOtherUser.lastSeen
+                        )
+                    }
+                }
+            onDispose {
+                registration.remove()
+            }
+        }
+    }
+
+    BackHandler(onBack = onDismiss)
+
+    var messageText by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    // Attach menu sheet state
+    var showAttachSheet by remember { mutableStateOf(false) }
+    var showSocialMediaPicker by remember { mutableStateOf(false) }
+
+    // Media selected for preview dialog
+    var previewMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var previewIsVideo by remember { mutableStateOf(false) }
+    var showGiftBoxWrapDialog by remember { mutableStateOf(false) }
+
+    // Full-screen viewer states
+    var fullScreenPhotoUrl by remember { mutableStateOf<String?>(null) }
+    var fullScreenPhotoSubtitle by remember { mutableStateOf<String?>(null) }
+    var fullScreenVideoUrl by remember { mutableStateOf<String?>(null) }
+    var fullScreenVideoSubtitle by remember { mutableStateOf<String?>(null) }
+
+    // Uploading states
+    var isUploading by remember { mutableStateOf(false) }
+    var uploadProgress by remember { mutableIntStateOf(0) }
+    var uploadStatusText by remember { mutableStateOf("") }
+
+    // Replying state
+    var replyingToMessage by remember { mutableStateOf<MessageEntity?>(null) }
+
+    // Direct Chat Typing state
+    val isOtherUserTyping by remember(currentUserId, otherUser.id) {
+        RepositoryManager.socialRepository.getDirectChatTypingStatus(currentUserId, otherUser.id)
+    }.collectAsState(initial = false)
+
+    var typingJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    LaunchedEffect(messageText) {
+        if (currentUserId.isNotEmpty() && otherUser.id.isNotEmpty()) {
+            typingJob?.cancel()
+            if (messageText.isNotBlank()) {
+                RepositoryManager.socialRepository.setDirectChatTypingStatus(currentUserId, otherUser.id, true)
+                typingJob = scope.launch {
+                    kotlinx.coroutines.delay(4000)
+                    RepositoryManager.socialRepository.setDirectChatTypingStatus(currentUserId, otherUser.id, false)
+                }
+            } else {
+                RepositoryManager.socialRepository.setDirectChatTypingStatus(currentUserId, otherUser.id, false)
+            }
+        }
+    }
+
+    DisposableEffect(currentUserId, otherUser.id) {
+        onDispose {
+            typingJob?.cancel()
+            scope.launch {
+                RepositoryManager.socialRepository.setDirectChatTypingStatus(currentUserId, otherUser.id, false)
+            }
+        }
+    }
+
+    // Local pending / failed uploads list
+    val localPendingUploads = remember { mutableStateListOf<PendingUpload>() }
+    val failedUploads = remember { mutableStateListOf<PendingUpload>() }
+
+    // Photo & Video pickers
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            previewMediaUri = uri
+            previewIsVideo = false
+        }
+    }
+
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            previewMediaUri = uri
+            previewIsVideo = true
+        }
+    }
+
+    val cameraPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            try {
+                val file = java.io.File(context.cacheDir, "camera_${System.currentTimeMillis()}.jpg")
+                java.io.FileOutputStream(file).use { out ->
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
+                }
+                previewMediaUri = Uri.fromFile(file)
+                previewIsVideo = false
+            } catch (e: Exception) {
+                Toast.makeText(context, "Failed to capture photo", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Voice Recorder state and permission
+    val voiceRecorder = remember { com.example.utils.VoiceRecorderHelper(context) }
+    val isRecordingVoice by voiceRecorder.isRecording.collectAsState()
+    val recordingDurationSeconds by voiceRecorder.recordingDurationSeconds.collectAsState()
+
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorder.release()
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            voiceRecorder.startRecording()
+        } else {
+            Toast.makeText(context, "Microphone permission required for voice notes", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Function to trigger upload and send
+    fun startUpload(pending: PendingUpload) {
+        scope.launch {
+            isUploading = true
+            uploadProgress = 10
+            uploadStatusText = if (pending.isVideo) "Uploading video..." else "Uploading photo..."
+            failedUploads.remove(pending)
+            if (!localPendingUploads.contains(pending)) {
+                localPendingUploads.add(pending)
+            }
+
+            val uploadedUrl = try {
+                mediaRepo.uploadMedia(pending.uri) { progress ->
+                    uploadProgress = progress
+                }
+            } catch (e: Exception) {
+                null
+            }
+
+            isUploading = false
+            localPendingUploads.remove(pending)
+
+            if (!uploadedUrl.isNullOrEmpty()) {
+                val duration = if (pending.isVideo) {
+                    getVideoDurationSeconds(context, pending.uri)
+                } else 0
+
+                val mediaType = if (pending.isVideo) "video" else "image"
+                val defaultText = if (pending.isVideo) "🎥 Video" else "📷 Photo"
+                val textToSend = pending.caption.ifEmpty { defaultText }
+
+                onSendMessage(
+                    textToSend,
+                    mediaType,
+                    uploadedUrl,
+                    duration,
+                    pending.replyToId,
+                    pending.replyToText,
+                    null
+                )
+            } else {
+                failedUploads.add(pending)
+                Toast.makeText(context, "Failed to upload media. Tap Retry to try again.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // Synced Chat Upgrades: Theme, Vanish Mode & Voice Changer Filter
+    val chatUpgradePrefs by remember(currentUserId, otherUser.id) {
+        com.example.repository.ProCreatorSuiteRepository.observeChatUpgradePrefs(currentUserId, otherUser.id)
+    }.collectAsState(initial = com.example.model.ChatUpgradePrefs())
+    var isVanishModeActive by remember { mutableStateOf(false) }
+    LaunchedEffect(chatUpgradePrefs.vanishModeEnabled) {
+        isVanishModeActive = chatUpgradePrefs.vanishModeEnabled
+    }
+    var showChatStudioSheet by remember { mutableStateOf(false) }
+    var showFullWatchPartyDialog by remember { mutableStateOf(false) }
+    var showInChatSearch by remember { mutableStateOf(false) }
+    var inChatSearchQuery by remember { mutableStateOf("") }
+    var showSharedMediaSheet by remember { mutableStateOf(false) }
+    var forwardingMessage by remember { mutableStateOf<MessageEntity?>(null) }
+
+    LaunchedEffect(Unit) {
+        com.example.utils.InstagramFeaturesManager.ensureInitialized(context)
+    }
+    val lockedChatKeys by com.example.utils.InstagramFeaturesManager.lockedChatKeysFlow.collectAsState()
+    val isChatLocked = remember(lockedChatKeys, currentUserId, otherUser.id) {
+        lockedChatKeys.contains(com.example.utils.InstagramFeaturesManager.chatPairKey(currentUserId, otherUser.id))
+    }
+    val chatWordFilterEnabled by com.example.utils.InstagramFeaturesManager.chatWordFilterEnabledFlow.collectAsState()
+    val privacyControls by remember(currentUserId) {
+        if (currentUserId.isNotBlank()) com.example.repository.FlagshipFeaturesRepository.listenPrivacyControls(currentUserId)
+        else kotlinx.coroutines.flow.flowOf(com.example.model.PrivacyControlsData())
+    }.collectAsState(initial = com.example.model.PrivacyControlsData())
+    val effectiveWordFilterActive = chatWordFilterEnabled && (privacyControls.filterOffensiveComments || privacyControls.customBlockedWords.isNotEmpty())
+
+    val displayedMessages = remember(messages, inChatSearchQuery, showInChatSearch, effectiveWordFilterActive, privacyControls.customBlockedWords, currentUserId) {
+        if (!showInChatSearch || inChatSearchQuery.isBlank()) messages
+        else {
+            val q = inChatSearchQuery.trim()
+            messages.filter { msg ->
+                val isFiltered = msg.senderId != currentUserId &&
+                    effectiveWordFilterActive &&
+                    com.example.utils.InstagramFeaturesManager.matchFilteredChatMessage(
+                        rawText = msg.message,
+                        customBlockedWords = privacyControls.customBlockedWords,
+                        includeBuiltInAbuse = privacyControls.filterOffensiveComments
+                    ) != null
+                !msg.isDeleted &&
+                    !isFiltered &&
+                    ChatUpgradeCatalog.stripSystemTags(msg.message).contains(q, ignoreCase = true)
+            }
+        }
+    }
+    val activeChatTheme = remember(chatUpgradePrefs.themeId) {
+        ChatUpgradeCatalog.resolveTheme(chatUpgradePrefs.themeId)
+    }
+    val activeVoiceFilter = remember(chatUpgradePrefs.voiceFilterId) {
+        ChatUpgradeCatalog.resolveVoiceFilter(chatUpgradePrefs.voiceFilterId)
+    }
+
+    // Auto-purge Vanish Mode messages when leaving chat while Vanish Mode was active
+    DisposableEffect(currentUserId, otherUser.id, isVanishModeActive) {
+        onDispose {
+            if (isVanishModeActive) {
+                scope.launch {
+                    com.example.repository.ProCreatorSuiteRepository.purgeVanishMessagesForChat(currentUserId, otherUser.id)
+                }
+            }
+        }
+    }
+
+    var disappearingMediaMode by remember { mutableStateOf("Keep in Chat") } // "View Once", "Allow Replay", "Keep in Chat"
+    var isSpoilerModeActive by remember { mutableStateOf(false) }
+
+    val totalCount = messages.size + localPendingUploads.size + failedUploads.size + (if (isOtherUserTyping) 1 else 0)
+    LaunchedEffect(totalCount) {
+        if (totalCount > 0) {
+            listState.animateScrollToItem(totalCount - 1)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (isVanishModeActive) {
+                    Modifier.background(Color(0xFF0A0A12))
+                } else if (activeChatTheme.id != "default") {
+                    Modifier.background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            listOf(activeChatTheme.bgTop, activeChatTheme.bgBottom)
+                        )
+                    )
+                } else {
+                    Modifier.background(MaterialTheme.colorScheme.background)
+                }
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        // Top App Bar
+        var showChatUserInfoDialog by remember { mutableStateOf(false) }
+        if (showChatUserInfoDialog) {
+            AlertDialog(
+                onDismissRequest = { showChatUserInfoDialog = false },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ChatUserAvatar(
+                            userId = resolvedOtherUser.id,
+                            avatarUrl = resolvedOtherUser.avatarUrl,
+                            username = resolvedOtherUser.username,
+                            displayName = resolvedOtherUser.displayName,
+                            size = 46.dp
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(resolvedOtherUser.username, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                if (resolvedOtherUser.isVerified || resolvedOtherUser.verificationStatus == "approved" || resolvedOtherUser.verificationStatus == com.example.model.VerificationStatus.VERIFIED_ACTIVE) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    VerificationBadge(user = resolvedOtherUser, modifier = Modifier.size(15.dp), showDialogOnClick = false)
+                                }
+                            }
+                            Text(
+                                text = formatChatActiveSubtitle(resolvedOtherUser.status, resolvedOtherUser.lastSeen),
+                                fontSize = 12.sp,
+                                color = if (resolvedOtherUser.status == "online") Color(0xFF4CAF50) else Color.Gray
+                            )
+                        }
+                    }
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (resolvedOtherUser.bio.isNotBlank()) {
+                            Text(resolvedOtherUser.bio, fontSize = 13.5.sp)
+                        }
+                        Button(
+                            onClick = {
+                                showChatUserInfoDialog = false
+                                onViewProfile(resolvedOtherUser.id)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("View Profile", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = {
+                                    showChatUserInfoDialog = false
+                                    onCallClick(false)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Audio", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    showChatUserInfoDialog = false
+                                    onCallClick(true)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Video", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showChatUserInfoDialog = false }) { Text("Close") }
+                }
+            )
+        }
+        var showHeaderOverflowMenu by remember { mutableStateOf(false) }
+        var showClearChatConfirm by remember { mutableStateOf(false) }
+        val dissolvingMessageStaggers = remember { mutableStateMapOf<String, Long>() }
+        val collapsedMessageIds = remember { mutableStateMapOf<String, Boolean>() }
+        val activeStatusText = remember(isVanishModeActive, isOtherUserTyping, resolvedOtherUser.status, resolvedOtherUser.lastSeen) {
+            when {
+                isVanishModeActive -> "Vanish Mode • Disappearing messages"
+                isOtherUserTyping -> "typing..."
+                else -> formatChatActiveSubtitle(resolvedOtherUser.status, resolvedOtherUser.lastSeen)
+            }
+        }
+        TopAppBar(
+            windowInsets = WindowInsets(0, 0, 0, 0),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .bounceClick()
+                        .clickable {
+                            if (resolvedOtherUser.id.isNotBlank()) {
+                                onViewProfile(resolvedOtherUser.id)
+                            } else {
+                                showChatUserInfoDialog = true
+                            }
+                        }
+                ) {
+                    Box {
+                        ChatUserAvatar(
+                            userId = resolvedOtherUser.id,
+                            avatarUrl = resolvedOtherUser.avatarUrl,
+                            username = resolvedOtherUser.username,
+                            displayName = resolvedOtherUser.displayName,
+                            size = 36.dp
+                        )
+                        if (resolvedOtherUser.status == "online") {
+                            Box(
+                                modifier = Modifier
+                                    .size(11.dp)
+                                    .align(Alignment.BottomEnd)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF4CAF50))
+                                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = resolvedOtherUser.username,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = if (isVanishModeActive) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                            if (resolvedOtherUser.isVerified || resolvedOtherUser.verificationStatus == "approved" || resolvedOtherUser.verificationStatus == com.example.model.VerificationStatus.VERIFIED_ACTIVE) {
+                                Spacer(modifier = Modifier.width(4.dp))
+                                VerificationBadge(
+                                    user = resolvedOtherUser,
+                                    modifier = Modifier.size(14.dp),
+                                    showDialogOnClick = true
+                                )
+                            }
+                        }
+                        Text(
+                            text = activeStatusText,
+                            color = if (isVanishModeActive) Color(0xFFB388FF)
+                            else if (isOtherUserTyping) MaterialTheme.colorScheme.primary
+                            else if (resolvedOtherUser.status == "online") Color(0xFF4CAF50)
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (isOtherUserTyping || isVanishModeActive) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            },
+            navigationIcon = {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = if (isVanishModeActive) Color.White else MaterialTheme.colorScheme.onSurface)
+                }
+            },
+            actions = {
+                val iconTint = if (isVanishModeActive || activeChatTheme.id != "default") Color.White else MaterialTheme.colorScheme.onSurface
+                IconButton(onClick = { onCallClick(false) }) {
+                    Icon(Icons.Default.Call, contentDescription = "Voice Call", tint = iconTint)
+                }
+                IconButton(onClick = { onCallClick(true) }) {
+                    Icon(Icons.Default.Videocam, contentDescription = "Video Call", tint = iconTint)
+                }
+                Box {
+                    IconButton(onClick = { showHeaderOverflowMenu = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "Chat Options", tint = iconTint)
+                    }
+                    DropdownMenu(
+                        expanded = showHeaderOverflowMenu,
+                        onDismissRequest = { showHeaderOverflowMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Watch Party", fontWeight = FontWeight.Medium) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.LiveTv,
+                                    contentDescription = null,
+                                    tint = Color(0xFF00C853)
+                                )
+                            },
+                            onClick = {
+                                showHeaderOverflowMenu = false
+                                triggerCrispMicroHaptic(context, strong = true)
+                                showFullWatchPartyDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (showInChatSearch) "Close Search" else "Search in Chat") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                showHeaderOverflowMenu = false
+                                showInChatSearch = !showInChatSearch
+                                if (!showInChatSearch) inChatSearchQuery = ""
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Chat Themes & Vanish") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (isVanishModeActive) Icons.Default.VisibilityOff else Icons.Default.AutoFixHigh,
+                                    contentDescription = null,
+                                    tint = if (isVanishModeActive) Color(0xFFB388FF) else activeChatTheme.accent
+                                )
+                            },
+                            onClick = {
+                                showHeaderOverflowMenu = false
+                                showChatStudioSheet = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("View Profile Details") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.PersonOutline,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                showHeaderOverflowMenu = false
+                                if (resolvedOtherUser.id.isNotBlank()) {
+                                    onViewProfile(resolvedOtherUser.id)
+                                } else {
+                                    showChatUserInfoDialog = true
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Clear Chat", color = Color(0xFFE53935)) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteSweep,
+                                    contentDescription = null,
+                                    tint = Color(0xFFE53935)
+                                )
+                            },
+                            onClick = {
+                                showHeaderOverflowMenu = false
+                                showClearChatConfirm = true
+                            }
+                        )
+                    }
+                }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = if (isVanishModeActive) Color(0xFF12121A)
+                else if (activeChatTheme.id != "default") activeChatTheme.bgTop
+                else MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
+            )
+        )
+
+        // In-Chat Search Bar
+        AnimatedVisibility(visible = showInChatSearch) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = inChatSearchQuery,
+                        onValueChange = { inChatSearchQuery = it },
+                        placeholder = { Text("Search messages...", fontSize = 13.sp) },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (inChatSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { inChatSearchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (inChatSearchQuery.isNotBlank()) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "${displayedMessages.size} found",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pinned Message Banner
+        AnimatedVisibility(visible = chatUpgradePrefs.pinnedMessageId.isNotBlank() && chatUpgradePrefs.pinnedMessageText.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        val targetIdx = displayedMessages.indexOfFirst { it.id == chatUpgradePrefs.pinnedMessageId }
+                        if (targetIdx >= 0) {
+                            scope.launch { listState.animateScrollToItem(targetIdx) }
+                        }
+                    }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PushPin,
+                        contentDescription = "Pinned",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Pinned • ${chatUpgradePrefs.pinnedSenderName.ifBlank { "Message" }}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = chatUpgradePrefs.pinnedMessageText,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                com.example.repository.ProCreatorSuiteRepository.updateChatUpgradePrefs(
+                                    uid1 = currentUserId,
+                                    uid2 = otherUser.id,
+                                    pinnedMessageId = "",
+                                    pinnedMessageText = "",
+                                    pinnedSenderName = ""
+                                )
+                            }
+                        },
+                        modifier = Modifier.size(26.dp)
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Unpin", modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
+        }
+
+        if (showChatStudioSheet) {
+            ChatThemeAndVoiceUpgradesSheet(
+                currentThemeId = chatUpgradePrefs.themeId,
+                vanishModeEnabled = isVanishModeActive,
+                currentVoiceFilterId = chatUpgradePrefs.voiceFilterId,
+                isChatLocked = isChatLocked,
+                onSelectTheme = { newTheme ->
+                    scope.launch {
+                        com.example.repository.ProCreatorSuiteRepository.updateChatUpgradePrefs(
+                            uid1 = currentUserId,
+                            uid2 = otherUser.id,
+                            themeId = newTheme
+                        )
+                    }
+                },
+                onToggleVanishMode = { enabled ->
+                    isVanishModeActive = enabled
+                    scope.launch {
+                        com.example.repository.ProCreatorSuiteRepository.updateChatUpgradePrefs(
+                            uid1 = currentUserId,
+                            uid2 = otherUser.id,
+                            vanishModeEnabled = enabled
+                        )
+                        if (!enabled) {
+                            com.example.repository.ProCreatorSuiteRepository.purgeVanishMessagesForChat(currentUserId, otherUser.id)
+                        }
+                    }
+                },
+                onSelectVoiceFilter = { filterId ->
+                    scope.launch {
+                        com.example.repository.ProCreatorSuiteRepository.updateChatUpgradePrefs(
+                            uid1 = currentUserId,
+                            uid2 = otherUser.id,
+                            voiceFilterId = filterId
+                        )
+                    }
+                    Toast.makeText(context, "Voice filter set: ${ChatUpgradeCatalog.resolveVoiceFilter(filterId).name}", Toast.LENGTH_SHORT).show()
+                },
+                onToggleChatLock = { lock ->
+                    com.example.utils.InstagramFeaturesManager.setChatLocked(context, currentUserId, otherUser.id, lock)
+                    Toast.makeText(
+                        context,
+                        if (lock) "Chat locked with Biometric" else "Chat unlocked",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                onOpenSharedMedia = { showSharedMediaSheet = true },
+                wordFilterEnabled = chatWordFilterEnabled,
+                customBlockedWords = privacyControls.customBlockedWords,
+                onToggleWordFilter = { enabled ->
+                    com.example.utils.InstagramFeaturesManager.setChatWordFilterEnabled(context, enabled)
+                },
+                onAddBlockedWord = { word ->
+                    if (currentUserId.isNotBlank()) {
+                        scope.launch {
+                            com.example.repository.FlagshipFeaturesRepository.addBlockedWord(currentUserId, word)
+                        }
+                    }
+                },
+                onRemoveBlockedWord = { word ->
+                    if (currentUserId.isNotBlank()) {
+                        scope.launch {
+                            com.example.repository.FlagshipFeaturesRepository.removeBlockedWord(currentUserId, word)
+                        }
+                    }
+                },
+                onStartWatchParty = { showFullWatchPartyDialog = true },
+                onDismiss = { showChatStudioSheet = false }
+            )
+        }
+
+        if (showSharedMediaSheet) {
+            ChatSharedMediaGallerySheet(
+                messages = messages,
+                onPhotoClick = { url -> fullScreenPhotoUrl = url },
+                onVideoClick = { url -> fullScreenVideoUrl = url },
+                onDismiss = { showSharedMediaSheet = false }
+            )
+        }
+
+        forwardingMessage?.let { msgToForward ->
+            ChatForwardMessageDialog(
+                currentUserId = currentUserId,
+                messageToForward = msgToForward,
+                onDismiss = { forwardingMessage = null }
+            )
+        }
+
+        if (showFullWatchPartyDialog) {
+            val partyRoomId = remember(currentUserId, otherUser.id) {
+                "wp_${com.example.repository.ProCreatorSuiteRepository.chatPairKey(currentUserId, otherUser.id)}"
+            }
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { showFullWatchPartyDialog = false },
+                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                WatchPartyScreen(
+                    initialRoomId = partyRoomId,
+                    partnerId = otherUser.id,
+                    onBack = { showFullWatchPartyDialog = false }
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = isVanishModeActive) {
+            Surface(
+                color = Color(0xFF1F1B2E),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFB388FF), modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Vanish Mode ON • Seen messages disappear when you close chat",
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Text(
+                        text = "Turn Off",
+                        color = Color(0xFFB388FF),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { isVanishModeActive = false }
+                    )
+                }
+            }
+        }
+
+        // Upload Progress Banner
+        AnimatedVisibility(visible = isUploading) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        progress = { uploadProgress / 100f },
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.5.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "$uploadStatusText $uploadProgress%",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+        }
+
+        // Messages List
+        if (showClearChatConfirm) {
+            AlertDialog(
+                onDismissRequest = { showClearChatConfirm = false },
+                title = { Text("Clear Chat?", fontWeight = FontWeight.Bold) },
+                text = { Text("All messages in this conversation will dissolve for you.") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showClearChatConfirm = false
+                            val visibleMsgIds = displayedMessages
+                                .filter { collapsedMessageIds[it.id] != true }
+                                .takeLast(18)
+                            visibleMsgIds.forEachIndexed { i, m ->
+                                dissolvingMessageStaggers[m.id] = i * 40L
+                            }
+                            val maxDelay = (visibleMsgIds.size * 40L) + 450L
+                            val allIds = displayedMessages.map { it.id }
+                            scope.launch {
+                                kotlinx.coroutines.delay(maxDelay)
+                                allIds.forEach { collapsedMessageIds[it] = true }
+                                RepositoryManager.socialRepository.clearChatForUser(currentUserId, resolvedOtherUser.id)
+                            }
+                        }
+                    ) {
+                        Text("Clear Chat", color = Color(0xFFE53935), fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearChatConfirm = false }) { Text("Cancel") }
+                }
+            )
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            itemsIndexed(displayedMessages, key = { index, m -> m.id.ifBlank { "tmp_${m.timestamp}_$index" } }) { index, message ->
+                val isMine = message.senderId == currentUserId
+                val nextMessage = displayedMessages.getOrNull(index + 1)
+                val showPeerAvatar = !isMine && (
+                    nextMessage == null ||
+                        nextMessage.isDeleted ||
+                        nextMessage.senderId != message.senderId
+                    )
+                val filteredReason = remember(message.id, message.message, isMine, effectiveWordFilterActive, privacyControls.customBlockedWords) {
+                    if (isMine || message.isDeleted || !effectiveWordFilterActive) null
+                    else com.example.utils.InstagramFeaturesManager.matchFilteredChatMessage(
+                        rawText = message.message,
+                        customBlockedWords = privacyControls.customBlockedWords,
+                        includeBuiltInAbuse = privacyControls.filterOffensiveComments
+                    )
+                }
+                val isMsgCollapsed = collapsedMessageIds[message.id] == true
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !isMsgCollapsed,
+                    exit = shrinkVertically(animationSpec = tween(250)) + fadeOut(animationSpec = tween(150))
+                ) {
+                    com.example.ui.effects.DustDissolveContainer(
+                        isDissolving = dissolvingMessageStaggers.containsKey(message.id),
+                        staggerDelayMs = dissolvingMessageStaggers[message.id] ?: 0L,
+                        fallbackArgb = if (isMine) 0xFF3797F0.toInt() else 0xFF475569.toInt(),
+                        onDissolveAnimationStarted = {
+                            val stagger = dissolvingMessageStaggers[message.id] ?: 0L
+                            scope.launch {
+                                kotlinx.coroutines.delay(150L + stagger)
+                                collapsedMessageIds[message.id] = true
+                            }
+                        }
+                    ) {
+                        FlagshipMessageBubble(
+                            message = message,
+                            isMine = isMine,
+                            showPeerAvatar = showPeerAvatar,
+                            currentUserId = currentUserId,
+                            otherUser = resolvedOtherUser,
+                            filteredReason = filteredReason,
+                            onPeerAvatarClick = { onViewProfile(resolvedOtherUser.id) },
+                            onViewProfile = { uid -> onViewProfile(uid) },
+                            onPhotoClick = { url ->
+                                fullScreenPhotoUrl = url
+                                fullScreenPhotoSubtitle = formatTime(message.timestamp)
+                            },
+                            onVideoClick = { url ->
+                                fullScreenVideoUrl = url
+                                fullScreenVideoSubtitle = formatTime(message.timestamp)
+                            },
+                            onReelClick = { reelId ->
+                                onOpenReel(reelId)
+                            },
+                            onReply = {
+                                replyingToMessage = message
+                            },
+                            onReaction = { emoji ->
+                                scope.launch {
+                                    val newReaction = if (message.reaction == emoji) null else emoji
+                                    RepositoryManager.socialRepository.reactToChatMessage(message.id, newReaction)
+                                }
+                            },
+                            onEdit = { newText ->
+                                scope.launch {
+                                    RepositoryManager.socialRepository.editChatMessage(message.id, newText)
+                                }
+                            },
+                            onDelete = { forEveryone ->
+                                dissolvingMessageStaggers[message.id] = 0L
+                                scope.launch {
+                                    kotlinx.coroutines.delay(410L)
+                                    RepositoryManager.socialRepository.deleteChatMessage(message.id, forEveryone, currentUserId)
+                                }
+                            },
+                    onPin = {
+                        scope.launch {
+                            val cleanPreview = ChatUpgradeCatalog.stripSystemTags(message.message)
+                                .ifBlank { message.mediaType?.uppercase() ?: "Media" }
+                            val senderLabel = if (isMine) "You" else otherUser.username
+                            com.example.repository.ProCreatorSuiteRepository.updateChatUpgradePrefs(
+                                uid1 = currentUserId,
+                                uid2 = otherUser.id,
+                                pinnedMessageId = message.id,
+                                pinnedMessageText = cleanPreview,
+                                pinnedSenderName = senderLabel
+                            )
+                            Toast.makeText(context, "Message pinned", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onForward = {
+                        forwardingMessage = message
+                    },
+                    onCallBackClick = { isVid ->
+                        onCallClick(isVid)
+                    }
+                        )
+                    }
+                }
+            }
+
+            // Local Pending Uploads Bubbles
+            items(localPendingUploads, key = { it.id }) { pending ->
+                PendingUploadBubble(
+                    pending = pending,
+                    progress = uploadProgress,
+                    isFailed = false,
+                    onRetry = {}
+                )
+            }
+
+            // Failed Uploads Bubbles
+            items(failedUploads, key = { it.id }) { failed ->
+                PendingUploadBubble(
+                    pending = failed,
+                    progress = 0,
+                    isFailed = true,
+                    onRetry = {
+                        startUpload(failed)
+                    }
+                )
+            }
+
+            // Real Instagram-style animated incoming typing bubble inside the message stream
+            if (isOtherUserTyping) {
+                item(key = "instagram_typing_indicator") {
+                    InstagramTypingBubbleRow(
+                        otherUser = resolvedOtherUser,
+                        modifier = Modifier.padding(top = 2.dp, bottom = 4.dp)
+                    )
+                }
+            }
+        }
+
+        // Replying Preview Banner
+        AnimatedVisibility(visible = replyingToMessage != null) {
+            replyingToMessage?.let { targetMsg ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(32.dp)
+                                .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (targetMsg.senderId == currentUserId) "Replying to yourself" else "Replying to ${otherUser.username}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            val snippet = when {
+                                targetMsg.mediaType == "image" -> "📷 Photo"
+                                targetMsg.mediaType == "video" -> "🎥 Video"
+                                else -> targetMsg.message
+                            }
+                            Text(
+                                text = snippet,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = { replyingToMessage = null }) {
+                            Icon(Icons.Default.Close, contentDescription = "Cancel reply", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Input Area
+        if (isRecordingVoice) {
+            val waveTransition = rememberInfiniteTransition(label = "voiceWave")
+            val wavePhase by waveTransition.animateFloat(
+                initialValue = 0.35f,
+                targetValue = 1.0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(420, easing = LinearEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "wavePhase"
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(Color.Red)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = formatDurationSeconds(recordingDurationSeconds),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    val baseHeights = listOf(8, 16, 22, 12, 20, 24, 14, 18, 24, 10, 18, 22, 15, 20, 12, 16, 10)
+                    baseHeights.forEachIndexed { idx, baseH ->
+                        val factor = if (idx % 2 == 0) wavePhase else (1.35f - wavePhase)
+                        val barH = (baseH * factor).coerceIn(5f, 24f).dp
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(barH)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color(0xFF0095F6))
+                        )
+                    }
+                }
+
+                // Cancel / Discard
+                IconButton(
+                    onClick = { voiceRecorder.cancelRecording() },
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Discard Recording",
+                        tint = Color(0xFFE53935),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                // Send Voice
+                IconButton(
+                    onClick = {
+                        val file = voiceRecorder.stopRecording()
+                        val duration = recordingDurationSeconds
+                        if (file != null && file.exists() && duration > 0) {
+                            scope.launch {
+                                try {
+                                    val mediaRepo = MediaRepository(context)
+                                    val audioUrl = mediaRepo.uploadMedia(Uri.fromFile(file))
+                                    val rep = replyingToMessage
+                                    replyingToMessage = null
+                                    val filterTag = if (activeVoiceFilter.id != "original") " [VOICE:${activeVoiceFilter.id}]" else ""
+                                    val vanishPrefix = if (isVanishModeActive) "[VANISH] " else ""
+                                    onSendMessage(
+                                        "${vanishPrefix}🎙️ Voice message${filterTag}",
+                                        "voice",
+                                        audioUrl,
+                                        duration,
+                                        rep?.id,
+                                        rep?.message?.ifEmpty { rep.mediaType },
+                                        null
+                                    )
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "Failed to send voice message", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .size(40.dp)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send Voice Message",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        } else {
+            AnimatedVisibility(visible = isSpoilerModeActive) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF2B2006),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clickable { isSpoilerModeActive = false }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("✨", fontSize = 13.sp)
+                        Text(
+                            text = "Gold Star Spoiler active — messages stay blurred until tapped",
+                            color = Color(0xFFFFE55C),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Turn off spoiler",
+                            tint = Color(0xFFFFD700),
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+
+            // 1:1 Instagram DM Bottom Pill Composer (Image 9: Blue Camera Circle | Message... | Mic | Gallery | Sticker | +)
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Blue Circular Camera Button (Left) + Snapchat Yellow Ephemeral Snap Shortcut
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF4A5DF9))
+                            .clickable {
+                                disappearingMediaMode = "Keep in Chat"
+                                try {
+                                    cameraPhotoLauncher.launch(null)
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "Camera unavailable", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoCamera,
+                            contentDescription = "Camera",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFFFC00))
+                            .clickable {
+                                disappearingMediaMode = "View Once"
+                                try {
+                                    cameraPhotoLauncher.launch(null)
+                                    Toast.makeText(context, "👻 Snap Mode (View Once) Ready", Toast.LENGTH_SHORT).show()
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "Camera unavailable", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("👻", fontSize = 15.sp)
+                    }
+
+                    // Clean Borderless Input Field
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (messageText.isEmpty()) {
+                            Text(
+                                text = "Message...",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                fontSize = 15.sp
+                            )
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = messageText,
+                            onValueChange = { messageText = it },
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontSize = 15.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(Color(0xFF4A5DF9)),
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (messageText.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { isSpoilerModeActive = !isSpoilerModeActive },
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSpoilerModeActive) Color(0xFFFFD700).copy(alpha = 0.25f) else Color.Transparent)
+                            ) {
+                                Text("✨", fontSize = 15.sp)
+                            }
+                            IconButton(
+                                onClick = { showGiftBoxWrapDialog = true },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Text("🎁", fontSize = 17.sp)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (isSpoilerModeActive) Color(0xFFD49B00) else Color(0xFF4A5DF9),
+                                modifier = Modifier
+                                    .padding(end = 2.dp)
+                                    .clickable {
+                                        val text = com.example.security.InputGuard.sanitizeChatMessage(messageText)
+                                        if (text.isNotBlank() && com.example.security.InputGuard.allowAction("dm_send:${otherUser.id}", 300L)) {
+                                            val rep = replyingToMessage
+                                            replyingToMessage = null
+                                            messageText = ""
+                                            val withVanish = if (isVanishModeActive) "[VANISH] $text" else text
+                                            val outbound = if (isSpoilerModeActive) "[SPOILER] $withVanish" else withVanish
+                                            onSendMessage(
+                                                outbound,
+                                                null,
+                                                null,
+                                                0,
+                                                rep?.id,
+                                                rep?.message?.ifEmpty { rep.mediaType },
+                                                null
+                                            )
+                                        }
+                                    }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Send",
+                                    tint = Color.White,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp).size(18.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        // Mic, Gallery, Sticker, + (Right side inside pill - Image 9)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val hasAudioPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                                        context,
+                                        android.Manifest.permission.RECORD_AUDIO
+                                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                    if (hasAudioPerm) {
+                                        voiceRecorder.startRecording()
+                                    } else {
+                                        recordAudioPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = "Voice",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = "Gallery",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { showSocialMediaPicker = true },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SentimentSatisfiedAlt,
+                                    contentDescription = "Stickers & GIFs",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { showAttachSheet = true },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AddCircleOutline,
+                                    contentDescription = "More Tools",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Attachment Options Bottom Sheet
+    if (showAttachSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAttachSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .navigationBarsPadding()
+            ) {
+                Text(
+                    text = "Share Content",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    modifier = Modifier.padding(bottom = 12.dp)
+                )
+
+                // Disappearing Media Mode Selector (View Once / Allow Replay / Keep in Chat)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf("View Once", "Allow Replay", "Keep in Chat").forEach { mode ->
+                        val isSelected = disappearingMediaMode == mode
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (isSelected) Color(0xFF0095F6) else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.clickable { disappearingMediaMode = mode }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (mode == "View Once") Icons.Default.Timer else if (mode == "Allow Replay") Icons.Default.Replay else Icons.Default.LockOpen,
+                                    contentDescription = null,
+                                    tint = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = mode,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isSpoilerModeActive) Color(0xFFFFD700) else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.clickable { isSpoilerModeActive = !isSpoilerModeActive }
+                    ) {
+                        Text(
+                            text = "✨ Gold Blur",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSpoilerModeActive) Color(0xFF1F1604) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceAround
+                ) {
+                    // Photo Option
+                    AttachmentOptionItem(
+                        icon = Icons.Default.Image,
+                        label = "Photo",
+                        containerColor = Color(0xFFE8F5E9),
+                        tintColor = Color(0xFF2E7D32),
+                        onClick = {
+                            showAttachSheet = false
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    )
+
+                    // Video Option
+                    AttachmentOptionItem(
+                        icon = Icons.Default.Videocam,
+                        label = "Video",
+                        containerColor = Color(0xFFEDE7F6),
+                        tintColor = Color(0xFF673AB7),
+                        onClick = {
+                            showAttachSheet = false
+                            videoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
+                        }
+                    )
+
+                    // Camera Option
+                    AttachmentOptionItem(
+                        icon = Icons.Default.CameraAlt,
+                        label = "Camera",
+                        containerColor = Color(0xFFE3F2FD),
+                        tintColor = Color(0xFF1976D2),
+                        onClick = {
+                            showAttachSheet = false
+                            try {
+                                cameraPhotoLauncher.launch(null)
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Camera unavailable", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+
+                    // Stickers & GIFs Option
+                    AttachmentOptionItem(
+                        icon = Icons.Default.EmojiEmotions,
+                        label = "Stickers",
+                        containerColor = Color(0xFFFFF3E0),
+                        tintColor = Color(0xFFE65100),
+                        onClick = {
+                            showAttachSheet = false
+                            showSocialMediaPicker = true
+                        }
+                    )
+
+                    // Instagram-style Gift Box Option
+                    AttachmentOptionItem(
+                        icon = Icons.Default.CardGiftcard,
+                        label = "Gift Box",
+                        containerColor = Color(0xFFFFEBEE),
+                        tintColor = Color(0xFFD81B60),
+                        onClick = {
+                            showAttachSheet = false
+                            showGiftBoxWrapDialog = true
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    // Social Media Picker Sheet (Stickers, GIFs, Emojis)
+    if (showSocialMediaPicker) {
+        SocialMediaPickerBottomSheet(
+            onDismissRequest = { showSocialMediaPicker = false },
+            initialTab = MediaPickerTab.STICKER,
+            onStickerSelected = { sticker ->
+                showSocialMediaPicker = false
+                val rep = replyingToMessage
+                replyingToMessage = null
+                onSendMessage(
+                    sticker.name.ifEmpty { "Sticker" },
+                    "sticker",
+                    sticker.mediaUrl.ifEmpty { sticker.thumbnailUrl },
+                    0,
+                    rep?.id,
+                    rep?.message?.ifEmpty { rep.mediaType },
+                    null
+                )
+                com.example.model.RepositoryManager.stickerRepository.recordStickerUsage(currentUserId, sticker)
+            },
+            onGifSelected = { gif ->
+                showSocialMediaPicker = false
+                val rep = replyingToMessage
+                replyingToMessage = null
+                onSendMessage(
+                    "Shared a GIF",
+                    "gif",
+                    gif.fullUrl,
+                    0,
+                    rep?.id,
+                    rep?.message?.ifEmpty { rep.mediaType },
+                    null
+                )
+            },
+            onEmojiSelected = { emoji ->
+                messageText += emoji
+                showSocialMediaPicker = false
+            }
+        )
+    }
+
+    // Instagram-style Gift Box Message Wrap Dialog
+    if (showGiftBoxWrapDialog) {
+        com.example.ui.components.GiftBoxWrapDialog(
+            initialText = messageText,
+            currentUserId = currentUserId,
+            onDismiss = { showGiftBoxWrapDialog = false },
+            onSendGiftBox = { wrappedText, styleKey, coins ->
+                val rep = replyingToMessage
+                replyingToMessage = null
+                messageText = ""
+                onSendMessage(
+                    wrappedText,
+                    "gift_box",
+                    styleKey,
+                    0,
+                    rep?.id,
+                    rep?.message?.ifEmpty { rep.mediaType },
+                    if (coins > 0) coins.toString() else null
+                )
+            }
+        )
+    }
+
+    // Media Preview Dialog (with Instagram Photo Filters + optional caption)
+    previewMediaUri?.let { uri ->
+        val dispatchUpload: (Uri, String) -> Unit = { finalUri, caption ->
+            val rep = replyingToMessage
+            replyingToMessage = null
+            val withMode = if (disappearingMediaMode != "Keep in Chat") "[$disappearingMediaMode] $caption".trim() else caption
+            val finalCaption = if (isSpoilerModeActive && !withMode.contains("[SPOILER]")) "[SPOILER] $withMode".trim() else withMode
+            val pending = PendingUpload(
+                id = "pending_${UUID.randomUUID().toString().take(8)}",
+                uri = finalUri,
+                isVideo = previewIsVideo,
+                caption = finalCaption,
+                replyToId = rep?.id,
+                replyToText = rep?.message?.ifEmpty { rep.mediaType }
+            )
+            previewMediaUri = null
+            startUpload(pending)
+        }
+        MediaSendPreviewDialog(
+            mediaUri = uri,
+            isVideo = previewIsVideo,
+            onSend = { caption -> dispatchUpload(uri, caption) },
+            onSendFiltered = { finalUri, caption -> dispatchUpload(finalUri, caption) },
+            onDismiss = { previewMediaUri = null }
+        )
+    }
+
+    // Full-Screen Photo Viewer
+    fullScreenPhotoUrl?.let { url ->
+        FullScreenPhotoViewer(
+            imageUrl = url,
+            title = otherUser.username,
+            subtitle = fullScreenPhotoSubtitle,
+            onDismiss = { fullScreenPhotoUrl = null }
+        )
+    }
+
+    // Full-Screen Video Viewer
+    fullScreenVideoUrl?.let { url ->
+        FullScreenVideoViewer(
+            videoUrl = url,
+            title = otherUser.username,
+            subtitle = fullScreenVideoSubtitle,
+            onDismiss = { fullScreenVideoUrl = null }
+        )
+    }
+}
+
+@Composable
+fun FlagshipMessageBubble(
+    message: MessageEntity,
+    isMine: Boolean,
+    showPeerAvatar: Boolean = true,
+    otherUser: User,
+    onPhotoClick: (String) -> Unit,
+    onVideoClick: (String) -> Unit,
+    onReelClick: (String) -> Unit,
+    onReply: () -> Unit,
+    onReaction: (String) -> Unit,
+    onEdit: (String) -> Unit = {},
+    onDelete: (Boolean) -> Unit = {},
+    onPin: () -> Unit = {},
+    onForward: () -> Unit = {},
+    filteredReason: String? = null,
+    onPeerAvatarClick: () -> Unit = {},
+    onViewProfile: (String) -> Unit = {},
+    onCallBackClick: (Boolean) -> Unit = {},
+    currentUserId: String = ""
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showReactionMenu by remember { mutableStateOf(false) }
+    var showEditDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    var editedText by remember(message.message) { mutableStateOf(message.message) }
+    var swipeOffsetX by remember { mutableFloatStateOf(0f) }
+    var revealFilteredMessage by remember(message.id) { mutableStateOf(false) }
+    val isSpoilerMsg = remember(message.message) { message.message.contains("[SPOILER]") }
+    var isSpoilerRevealed by remember(message.id) { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .offset(x = (swipeOffsetX / 3f).dp)
+            .pointerInput(message.id) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        if (kotlin.math.abs(swipeOffsetX) > 90f) {
+                            onReply()
+                        }
+                        swipeOffsetX = 0f
+                    },
+                    onDragCancel = { swipeOffsetX = 0f },
+                    onHorizontalDrag = { _, dragAmount ->
+                        swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(-160f, 160f)
+                    }
+                )
+            },
+        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
+    ) {
+        if (!isMine) {
+            if (showPeerAvatar) {
+                ChatUserAvatar(
+                    userId = otherUser.id,
+                    avatarUrl = otherUser.avatarUrl,
+                    username = otherUser.username,
+                    displayName = otherUser.displayName,
+                    size = 28.dp,
+                    modifier = Modifier
+                        .bounceClick()
+                        .clickable { onPeerAvatarClick() }
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            } else {
+                Spacer(modifier = Modifier.width(36.dp))
+            }
+        }
+
+        Column(
+            horizontalAlignment = if (isMine) Alignment.End else Alignment.Start,
+            modifier = Modifier.widthIn(max = 290.dp)
+        ) {
+            // Reaction Bar Popup
+            AnimatedVisibility(visible = showReactionMenu) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val emojis = listOf("❤️", "😂", "🔥", "👍", "😮", "😢")
+                        emojis.forEach { emoji ->
+                            Text(
+                                text = emoji,
+                                fontSize = 20.sp,
+                                modifier = Modifier
+                                    .clickable {
+                                        onReaction(emoji)
+                                        showReactionMenu = false
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                onReply()
+                                showReactionMenu = false
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Reply,
+                                contentDescription = "Reply",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        if (isMine && !message.isDeleted && message.mediaType == null) {
+                            IconButton(
+                                onClick = {
+                                    showReactionMenu = false
+                                    showEditDialog = true
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Edit,
+                                    contentDescription = "Edit",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                        if (!message.isDeleted) {
+                            IconButton(
+                                onClick = {
+                                    showReactionMenu = false
+                                    onPin()
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.PushPin,
+                                    contentDescription = "Pin",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    showReactionMenu = false
+                                    onForward()
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Share,
+                                    contentDescription = "Forward",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    showReactionMenu = false
+                                    showDeleteDialog = true
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Delete",
+                                    tint = Color(0xFFE53935),
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Quoted Reply Preview Card
+            if (!message.replyToText.isNullOrEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
+                    color = if (isMine) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f) else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(22.dp)
+                                .background(if (isMine) Color.White else MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = message.replyToText ?: "",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            color = if (isMine) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Deleted Message check or Filtered Word check or Main Message Content Box
+            if (message.isDeleted) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Block,
+                            contentDescription = "Deleted",
+                            tint = Color.Gray,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "This message was deleted",
+                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                            color = Color.Gray,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            } else if (filteredReason != null && !revealFilteredMessage) {
+                FilteredChatMessagePlaceholder(
+                    reason = filteredReason,
+                    onRevealClick = { revealFilteredMessage = true }
+                )
+            } else if (message.mediaType == "call") {
+                val payload = (message.mediaUrl ?: "").removePrefix("call://").split("|")
+                val callStatusRaw = payload.getOrNull(0)?.ifBlank { "ended" } ?: "ended"
+                val callDurationSec = payload.getOrNull(1)?.toIntOrNull() ?: message.videoDurationSeconds
+                val callIsVideo = payload.getOrNull(2)?.toBooleanStrictOrNull() ?: false
+                val isMissedOrFailed = callStatusRaw == "missed" || callStatusRaw == "declined" || callStatusRaw == "cancelled"
+                val callTitle = when (callStatusRaw) {
+                    "missed" -> "Missed Call"
+                    "declined" -> "Declined Call"
+                    "cancelled" -> "Canceled Call"
+                    else -> if (isMine) "Outgoing Call" else "Incoming Call"
+                }
+                val arrowIcon = when {
+                    isMissedOrFailed -> Icons.AutoMirrored.Filled.CallMissed
+                    isMine -> Icons.AutoMirrored.Filled.CallMade
+                    else -> Icons.AutoMirrored.Filled.CallReceived
+                }
+                val arrowTint = when {
+                    isMissedOrFailed -> Color(0xFFFF3B30)
+                    isMine -> Color(0xFF34C759)
+                    else -> Color(0xFF60A5FA)
+                }
+                val durationLabel = if (callDurationSec > 0) {
+                    String.format(java.util.Locale.US, "%02d:%02d", callDurationSec / 60, callDurationSec % 60)
+                } else ""
+                val bubbleGradient = if (isMine) {
+                    androidx.compose.ui.graphics.Brush.linearGradient(
+                        listOf(Color(0xFF2E96E0), Color(0xFF7B52E6))
+                    )
+                } else {
+                    androidx.compose.ui.graphics.Brush.linearGradient(
+                        listOf(
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+                        )
+                    )
+                }
+                val primaryText = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
+                val secondaryText = if (isMine) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .widthIn(min = 210.dp, max = 270.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(bubbleGradient)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { onCallBackClick(callIsVideo) },
+                                onLongPress = { showReactionMenu = !showReactionMenu }
+                            )
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = callTitle,
+                                color = primaryText,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = arrowIcon,
+                                    contentDescription = null,
+                                    tint = arrowTint,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = buildString {
+                                        append(formatTime(message.timestamp))
+                                        if (durationLabel.isNotEmpty()) append(", $durationLabel")
+                                    },
+                                    color = secondaryText,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(primaryText.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (callIsVideo) Icons.Default.Videocam else Icons.Default.Call,
+                                contentDescription = "Call back",
+                                tint = primaryText,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+            } else if (message.mediaType == "gift_box") {
+                Box(
+                    modifier = Modifier.pointerInput(Unit) {
+                        detectTapGestures(
+                            onLongPress = { showReactionMenu = !showReactionMenu }
+                        )
+                    }
+                ) {
+                    com.example.ui.components.InstagramGiftBoxBubble(
+                        message = message,
+                        isMine = isMine,
+                        onClaimCoins = { bonusCoins ->
+                            if (!isMine && bonusCoins > 0 && currentUserId.isNotEmpty()) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Gift Box coin claims are server-verified only — client balance credits are disabled.",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    )
+                }
+            } else {
+                // Check if this is a shared post/reel (Instagram style)
+                val sharedMediaMatch = remember(message.id, message.sharedVideoId, message.mediaType, message.message) {
+                    extractSharedChatMedia(message)
+                }
+
+                if (sharedMediaMatch != null) {
+                    val extractedPostId = sharedMediaMatch.postId
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onLongPress = { showReactionMenu = !showReactionMenu }
+                                    )
+                                }
+                        ) {
+                            InstagramSharedMediaBubble(
+                                postId = extractedPostId,
+                                mediaUrl = message.mediaUrl,
+                                thumbnailUrl = message.thumbnailUrl,
+                                mediaType = sharedMediaMatch.mediaType,
+                                messageCaption = message.message,
+                                isMine = isMine,
+                                onMediaClick = { pId, mUrl, isVid ->
+                                    if (pId.isNotEmpty()) {
+                                        onReelClick(pId)
+                                    } else if (mUrl.isNotEmpty()) {
+                                        if (isVid) onVideoClick(mUrl) else onPhotoClick(mUrl)
+                                    }
+                                },
+                                onAuthorClick = { uid ->
+                                    if (uid.isNotBlank()) onViewProfile(uid)
+                                }
+                            )
+                        }
+
+                        // Floating Side Action Circles (Forward + Remix/Cut — Image 9 Style)
+                        if (!isMine) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF262629))
+                                        .clickable {
+                                            val targetId = extractedPostId ?: ""
+                                            if (targetId.isNotEmpty()) onReelClick(targetId)
+                                            else onReaction("🔥")
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Forward",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF262629))
+                                        .clickable {
+                                            val targetId = extractedPostId ?: ""
+                                            if (targetId.isNotEmpty()) onReelClick(targetId)
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCut,
+                                        contentDescription = "Remix",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .clip(
+                                RoundedCornerShape(
+                                    topStart = 18.dp,
+                                    topEnd = 18.dp,
+                                    bottomStart = if (isMine) 18.dp else 4.dp,
+                                    bottomEnd = if (isMine) 4.dp else 18.dp
+                                )
+                            )
+                            .background(
+                                if (isMine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
+                            )
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onLongPress = { showReactionMenu = !showReactionMenu }
+                                )
+                            }
+                    ) {
+                        Column {
+                            // CASE 0: NOTE REPLY BADGE
+                            if (message.mediaType == "NOTE_REPLY") {
+                                Surface(
+                                    color = if (isMine) Color.White.copy(alpha = 0.2f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "💭 ${message.replyToText ?: "Replying to note"}",
+                                            fontSize = 12.sp,
+                                            color = if (isMine) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+
+                            val isSnapOnce = message.message.contains("[View Once]", ignoreCase = true)
+                            val isSnapReplay = message.message.contains("[Allow Replay]", ignoreCase = true)
+                            val isEphemeralSnap = (isSnapOnce || isSnapReplay) && !message.mediaUrl.isNullOrEmpty() && (message.mediaType == "image" || message.mediaType == "video")
+                            var showSnapCountdownViewer by remember(message.id) { mutableStateOf(false) }
+                            val snapPrefs = remember { context.getSharedPreferences("si_snap_views", android.content.Context.MODE_PRIVATE) }
+                            var snapViewCount by remember(message.id) { mutableIntStateOf(snapPrefs.getInt(message.id, 0)) }
+                            val maxAllowedViews = if (isSnapReplay) 2 else 1
+
+                            if (isEphemeralSnap) {
+                                val canOpenSnap = isMine || snapViewCount < maxAllowedViews
+                                val accentSnap = if (message.mediaType == "video") Color(0xFFA855F7) else Color(0xFFFF1744)
+                                Surface(
+                                    onClick = {
+                                        if (!canOpenSnap) {
+                                            Toast.makeText(context, "Snap already opened and expired!", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            if (!isMine) {
+                                                snapViewCount += 1
+                                                snapPrefs.edit().putInt(message.id, snapViewCount).apply()
+                                            }
+                                            showSnapCountdownViewer = true
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (canOpenSnap) accentSnap.copy(alpha = 0.22f) else Color(0xFF1F222A),
+                                    border = androidx.compose.foundation.BorderStroke(1.2.dp, if (canOpenSnap) accentSnap else Color.Gray.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .widthIn(min = 190.dp, max = 250.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (canOpenSnap) accentSnap else Color.Gray.copy(alpha = 0.4f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = if (!canOpenSnap) Icons.Default.MarkChatRead else if (message.mediaType == "video") Icons.Default.Videocam else Icons.Default.CameraAlt,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = when {
+                                                    isMine -> if (message.mediaType == "video") "Sent Video Snap (10s)" else "Sent Snap (10s)"
+                                                    !canOpenSnap -> "Opened • Snap Expired"
+                                                    snapViewCount == 1 && isSnapReplay -> "Tap to Replay Snap (1 left)"
+                                                    message.mediaType == "video" -> "New Video Snap • Tap to view"
+                                                    else -> "New Snap • Tap to view"
+                                                },
+                                                color = if (isMine) Color.White else if (canOpenSnap) Color.White else Color.Gray,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = if (isSnapReplay) "Allow Replay • 10s Timer" else "View Once • 10s Timer",
+                                                color = (if (isMine) Color.White else Color.LightGray).copy(alpha = 0.72f),
+                                                fontSize = 10.5.sp
+                                            )
+                                        }
+                                    }
+                                }
+                                val snapMediaUrl = message.mediaUrl
+                                if (showSnapCountdownViewer && !snapMediaUrl.isNullOrEmpty()) {
+                                    EphemeralSnapTimerDialog(
+                                        mediaUrl = snapMediaUrl,
+                                        isVideo = message.mediaType == "video",
+                                        senderName = if (isMine) "You" else otherUser.username,
+                                        onDismiss = { showSnapCountdownViewer = false }
+                                    )
+                                }
+                            } else if (message.mediaType == "image" && !message.mediaUrl.isNullOrEmpty()) {
+                                val imageMediaUrl = message.mediaUrl.orEmpty()
+                                com.example.ui.effects.GoldSpoilerRevealerBox(
+                                    isSpoiler = isSpoilerMsg,
+                                    isRevealed = isSpoilerRevealed,
+                                    onReveal = { isSpoilerRevealed = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 160.dp, max = 280.dp)
+                                        .clickable {
+                                            if (isSpoilerMsg && !isSpoilerRevealed) {
+                                                isSpoilerRevealed = true
+                                            } else {
+                                                onPhotoClick(imageMediaUrl)
+                                            }
+                                        }
+                                ) {
+                                    SubcomposeAsyncImage(
+                                        model = imageMediaUrl,
+                                        contentDescription = "Shared Photo",
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 160.dp, max = 280.dp),
+                                        contentScale = ContentScale.Crop,
+                                        loading = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(200.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(32.dp),
+                                                    color = if (isMine) Color.White else MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        },
+                                        error = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(180.dp)
+                                                    .background(Color.DarkGray.copy(alpha = 0.5f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                    Icon(Icons.Default.BrokenImage, contentDescription = "Error", tint = Color.LightGray)
+                                                    Text("Failed to load photo", color = Color.LightGray, fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+
+                            // CASE 2: VIDEO MESSAGE (Regular uploaded video)
+                            val videoMediaUrl = message.mediaUrl
+                            if (!isEphemeralSnap && message.mediaType == "video" && !videoMediaUrl.isNullOrEmpty()) {
+                                com.example.ui.effects.GoldSpoilerRevealerBox(
+                                    isSpoiler = isSpoilerMsg,
+                                    isRevealed = isSpoilerRevealed,
+                                    onReveal = { isSpoilerRevealed = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 160.dp, max = 260.dp)
+                                        .clickable {
+                                            if (isSpoilerMsg && !isSpoilerRevealed) {
+                                                isSpoilerRevealed = true
+                                            } else {
+                                                onVideoClick(videoMediaUrl)
+                                            }
+                                        }
+                                ) {
+                                    AsyncImage(
+                                        model = message.thumbnailUrl ?: videoMediaUrl,
+                                        contentDescription = "Video Thumbnail",
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 160.dp, max = 260.dp),
+                                        contentScale = ContentScale.Crop
+                                    )
+
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.Center)
+                                            .size(52.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.65f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = "Play Video",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(34.dp)
+                                        )
+                                    }
+
+                                    if (message.videoDurationSeconds > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(8.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(Color.Black.copy(alpha = 0.7f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = formatDurationSeconds(message.videoDurationSeconds),
+                                                color = Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // CASE 4: VOICE MESSAGE (with optional Voice Changer Filter pitch/speed)
+                            val voiceMediaUrl = message.mediaUrl
+                            if ((message.mediaType == "voice" || message.mediaType == "audio") && !voiceMediaUrl.isNullOrEmpty()) {
+                                val parsedVoiceFilter = remember(message.message) {
+                                    ChatUpgradeCatalog.parseVoiceFilterFromCaption(message.message)
+                                }
+                                VoiceMessageBubbleItem(
+                                    audioUrl = voiceMediaUrl,
+                                    durationSeconds = message.videoDurationSeconds,
+                                    isMine = isMine,
+                                    voiceFilter = parsedVoiceFilter
+                                )
+                            }
+
+                            // CASE 5: STICKER OR GIF MESSAGE
+                            if ((message.mediaType == "sticker" || message.mediaType == "gif") && !message.mediaUrl.isNullOrEmpty()) {
+                                val context = androidx.compose.ui.platform.LocalContext.current
+                                val imageLoader = remember {
+                                    coil.ImageLoader.Builder(context)
+                                        .components {
+                                            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                                                add(coil.decode.ImageDecoderDecoder.Factory())
+                                            } else {
+                                                add(coil.decode.GifDecoder.Factory())
+                                            }
+                                        }
+                                        .build()
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .padding(4.dp)
+                                        .sizeIn(maxWidth = 180.dp, maxHeight = 180.dp)
+                                ) {
+                                    AsyncImage(
+                                        model = coil.request.ImageRequest.Builder(context)
+                                            .data(message.mediaUrl)
+                                            .crossfade(true)
+                                            .build(),
+                                        imageLoader = imageLoader,
+                                        contentDescription = if (message.mediaType == "sticker") "Sticker" else "GIF",
+                                        modifier = Modifier
+                                            .sizeIn(maxWidth = 180.dp, maxHeight = 180.dp)
+                                            .clip(RoundedCornerShape(12.dp)),
+                                        contentScale = ContentScale.Fit
+                                    )
+                                }
+                            }
+
+                            // Caption or Text Message (strip internal [VANISH] and [VOICE:*] tags cleanly)
+                            val isVanishTagged = message.message.contains("[VANISH]")
+                            val cleanDisplayText = remember(message.message) {
+                                ChatUpgradeCatalog.stripSystemTags(message.message)
+                            }
+                            val isVoiceMedia = message.mediaType == "voice" || message.mediaType == "audio"
+                            val showText = cleanDisplayText.isNotBlank() &&
+                                    !isVoiceMedia &&
+                                    !(message.mediaType != null && (cleanDisplayText == "📷 Photo" || cleanDisplayText == "🎥 Video" || cleanDisplayText == "🎙️ Voice message" || message.mediaType == "sticker" || message.mediaType == "gif"))
+
+                            if (isVanishTagged) {
+                                Text(
+                                    text = "👻 Vanish",
+                                    color = Color(0xFFD8B4FE),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(start = 14.dp, top = 6.dp)
+                                )
+                            }
+
+                            if (showText) {
+                                com.example.ui.effects.GoldSpoilerRevealerBox(
+                                    isSpoiler = isSpoilerMsg && message.mediaType == null,
+                                    isRevealed = isSpoilerRevealed,
+                                    isTextContent = true,
+                                    onReveal = { isSpoilerRevealed = true }
+                                ) {
+                                    Text(
+                                        text = cleanDisplayText,
+                                        color = if (isMine) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 15.sp,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    )
+                                }
+                                val matchedSocialUrl = remember(cleanDisplayText) {
+                                    Regex("""https?://(?:socialindia-2cdf0\.web\.app|socialindia\.app|upload\.app/socialindia)[^\s]*|socialindia://[^\s]+""")
+                                        .find(cleanDisplayText)?.value
+                                }
+                                if (!matchedSocialUrl.isNullOrBlank()) {
+                                    RichSocialLinkPreviewCard(
+                                        url = matchedSocialUrl,
+                                        onOpenPostOrVideo = { id -> onReelClick(id) },
+                                        onOpenProfile = { u -> onViewProfile(u) },
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+
+                            val isStoryMentionMsg = !isMine && (
+                                message.message.contains("mentioned you in", ignoreCase = true) ||
+                                    message.mediaType.equals("STORY_MENTION", ignoreCase = true) ||
+                                    (message.message.contains("story", ignoreCase = true) && !message.mediaUrl.isNullOrEmpty())
+                                )
+                            var showStoryRepostCreator by remember { mutableStateOf(false) }
+                            if (isStoryMentionMsg) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0xFF0095F6),
+                                    modifier = Modifier
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .clickable {
+                                            triggerCrispMicroHaptic(context, strong = true)
+                                            showStoryRepostCreator = true
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AddCircleOutline,
+                                            contentDescription = "Add to your story",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Add this to your story",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
+                                }
+                            }
+                            if (showStoryRepostCreator) {
+                                val targetMedia = message.mediaUrl?.ifBlank { message.thumbnailUrl ?: "" } ?: ""
+                                StoryCreatorDialog(
+                                    onDismiss = { showStoryRepostCreator = false },
+                                    initialMediaUri = if (targetMedia.isNotBlank()) Uri.parse(targetMedia) else null,
+                                    repostVideoUrl = targetMedia.ifBlank { null },
+                                    mentionedUserId = otherUser.id,
+                                    mentionedUsername = otherUser.username,
+                                    initialText = "@${otherUser.username}",
+                                    isReback = true
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Attached Reaction Badge
+            val reactionText = message.reaction
+            if (!reactionText.isNullOrEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .offset(y = (-8).dp)
+                        .padding(horizontal = 6.dp)
+                        .shadow(2.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .clickable { onReaction(reactionText) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(text = reactionText, fontSize = 13.sp)
+                }
+            }
+
+            // Timestamp and Status Checkmarks
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 2.dp, end = 2.dp)
+            ) {
+                Text(
+                    text = formatTime(message.timestamp) + if (message.isEdited) " • Edited" else "",
+                    fontSize = 11.sp,
+                    color = Color.Gray
+                )
+                if (isMine) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    when (message.status) {
+                        "sending" -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                strokeWidth = 1.5.dp,
+                                color = Color.Gray
+                            )
+                        }
+                        "read" -> {
+                            Icon(
+                                imageVector = Icons.Default.DoneAll,
+                                contentDescription = "Read",
+                                tint = Color(0xFF34B7F1),
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        "delivered" -> {
+                            Icon(
+                                imageVector = Icons.Default.DoneAll,
+                                contentDescription = "Delivered",
+                                tint = Color.Gray,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        "failed" -> {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = "Failed",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        else -> { // "sent"
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Sent",
+                                tint = Color.Gray,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Edit Dialog
+    if (showEditDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            title = { Text("Edit Message", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = editedText,
+                    onValueChange = { editedText = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Message") },
+                    maxLines = 4
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = editedText.trim()
+                        if (trimmed.isNotBlank()) {
+                            onEdit(trimmed)
+                            showEditDialog = false
+                        }
+                    }
+                ) {
+                    Text("Save", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Delete Dialog
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("Delete Message?", fontWeight = FontWeight.Bold) },
+            text = { Text("Are you sure you want to delete this message?") },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    if (isMine) {
+                        TextButton(
+                            onClick = {
+                                onDelete(true)
+                                showDeleteDialog = false
+                            }
+                        ) {
+                            Text("Delete for everyone", color = Color(0xFFE53935), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            onDelete(false)
+                            showDeleteDialog = false
+                        }
+                    ) {
+                        Text("Delete for me", color = Color(0xFFE53935))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Bubble displaying playable voice message with waveform simulation
+ */
+@Composable
+fun VoiceMessageBubbleItem(
+    audioUrl: String,
+    durationSeconds: Int,
+    isMine: Boolean,
+    voiceFilter: VoiceFilterSpec = ChatUpgradeCatalog.VOICE_FILTERS.first()
+) {
+    val voicePlayer = remember { com.example.utils.VoicePlayerHelper() }
+    val isPlaying by voicePlayer.isPlaying.collectAsState()
+    val currentPositionMs by voicePlayer.currentPositionMs.collectAsState()
+    val totalDurationMs by voicePlayer.totalDurationMs.collectAsState()
+
+    DisposableEffect(audioUrl) {
+        onDispose {
+            voicePlayer.release()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (voiceFilter.id != "original") {
+            Text(
+                text = "${voiceFilter.emoji} ${voiceFilter.name} Filter",
+                color = if (isMine) Color(0xFFFFF59D) else Color(0xFF00F0FF),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 12.dp, top = 6.dp)
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = {
+                    voicePlayer.playOrPause(
+                        url = audioUrl,
+                        pitch = voiceFilter.pitch,
+                        speed = voiceFilter.speed
+                    )
+                },
+            modifier = Modifier
+                .size(40.dp)
+                .background(
+                    if (isMine) Color.White.copy(alpha = 0.25f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                    CircleShape
+                )
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (isPlaying) "Pause Voice Note" else "Play Voice Note",
+                tint = if (isMine) Color.White else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                val heights = listOf(8, 14, 20, 12, 18, 22, 16, 10, 14, 24, 18, 12, 20, 16, 12, 8, 18, 22, 14, 10)
+                val progress = if (totalDurationMs > 0) (currentPositionMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f) else 0f
+                val activeCount = (heights.size * progress).toInt()
+
+                heights.forEachIndexed { index, h ->
+                    val isActive = index <= activeCount
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(h.dp)
+                            .background(
+                                color = if (isActive) {
+                                    if (isMine) Color.White else MaterialTheme.colorScheme.primary
+                                } else {
+                                    if (isMine) Color.White.copy(alpha = 0.4f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                                },
+                                shape = RoundedCornerShape(2.dp)
+                            )
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            val displayDuration = if (isPlaying && currentPositionMs > 0) {
+                formatDurationSeconds(currentPositionMs / 1000)
+            } else {
+                formatDurationSeconds(durationSeconds)
+            }
+
+            Text(
+                text = displayDuration,
+                fontSize = 11.sp,
+                color = if (isMine) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+            )
+        }
+        }
+    }
+}
+
+/**
+ * Bubble shown when media is being uploaded locally or failed to upload.
+ */
+@Composable
+fun PendingUploadBubble(
+    pending: PendingUpload,
+    progress: Int,
+    isFailed: Boolean,
+    onRetry: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
+    ) {
+        Column(
+            horizontalAlignment = Alignment.End,
+            modifier = Modifier.widthIn(max = 280.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Column {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SubcomposeAsyncImage(
+                            model = pending.uri,
+                            contentDescription = "Pending Media",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(180.dp),
+                            contentScale = ContentScale.Crop
+                        )
+
+                        // Dark overlay with indicator or retry
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.5f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isFailed) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.clickable { onRetry() }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = "Retry",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text("Upload failed. Tap to retry", color = Color.White, fontSize = 12.sp)
+                                }
+                            } else {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CircularProgressIndicator(
+                                        progress = { progress / 100f },
+                                        color = Color.White,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text("$progress%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
+                    if (pending.caption.isNotBlank()) {
+                        Text(
+                            text = pending.caption,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (isFailed) "Failed" else "Sending...",
+                fontSize = 11.sp,
+                color = if (isFailed) MaterialTheme.colorScheme.error else Color.Gray
+            )
+        }
+    }
+}
+
+@Composable
+fun AttachmentOptionItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    containerColor: Color,
+    tintColor: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = onClick
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .background(containerColor),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tintColor,
+                modifier = Modifier.size(28.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(text = label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+fun formatTime(timestamp: Long): String {
+    val formatter = SimpleDateFormat("h:mm a", Locale.getDefault())
+    return formatter.format(Date(timestamp))
+}
+
+@Composable
+fun EphemeralSnapTimerDialog(
+    mediaUrl: String,
+    isVideo: Boolean,
+    senderName: String,
+    onDismiss: () -> Unit
+) {
+    var secondsLeft by remember { mutableIntStateOf(10) }
+    LaunchedEffect(Unit) {
+        while (secondsLeft > 0) {
+            kotlinx.coroutines.delay(1000L)
+            secondsLeft -= 1
+        }
+        onDismiss()
+    }
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .clickable { onDismiss() }
+        ) {
+            if (isVideo) {
+                FullScreenVideoViewer(
+                    videoUrl = mediaUrl,
+                    title = "👻 $senderName's Snap",
+                    subtitle = "${secondsLeft}s remaining",
+                    onDismiss = onDismiss
+                )
+            } else {
+                AsyncImage(
+                    model = mediaUrl,
+                    contentDescription = "Ephemeral Snap",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(shape = RoundedCornerShape(14.dp), color = Color.Black.copy(alpha = 0.65f)) {
+                    Text(
+                        text = "👻 $senderName • Ephemeral Snap",
+                        color = Color(0xFFFFFC00),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Surface(shape = CircleShape, color = Color(0xFFFF1744)) {
+                    Text(
+                        text = "${secondsLeft}s",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RichSocialLinkPreviewCard(
+    url: String,
+    onOpenPostOrVideo: (String) -> Unit,
+    onOpenProfile: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val parsed = remember(url) {
+        val uri = runCatching { Uri.parse(url) }.getOrNull()
+        val videoParam = uri?.getQueryParameter("video") ?: uri?.getQueryParameter("reel") ?: uri?.getQueryParameter("post")
+        val userParam = uri?.getQueryParameter("u") ?: uri?.getQueryParameter("user") ?: uri?.getQueryParameter("profile")
+        val segs = uri?.pathSegments.orEmpty()
+        when {
+            !videoParam.isNullOrBlank() -> "MEDIA" to videoParam
+            !userParam.isNullOrBlank() -> "PROFILE" to userParam
+            segs.size >= 2 && (segs[0] == "reel" || segs[0] == "post" || segs[0] == "p" || segs[0] == "video") -> "MEDIA" to segs[1]
+            segs.size >= 2 && (segs[0] == "u" || segs[0] == "profile") -> "PROFILE" to segs[1]
+            else -> "HOME" to ""
+        }
+    }
+    var thumbUrl by remember(url) { mutableStateOf("") }
+    var titleText by remember(url) { mutableStateOf("Social India ${if (parsed.first == "PROFILE") "Creator Profile" else "Post & Reel"}") }
+    var subText by remember(url) { mutableStateOf(url) }
+    val context = LocalContext.current
+
+    LaunchedEffect(parsed) {
+        if (parsed.first == "MEDIA" && parsed.second.isNotBlank()) {
+            runCatching {
+                val doc = RepositoryManager.firestore.collection("posts").document(parsed.second).get().await()
+                if (doc.exists()) {
+                    thumbUrl = doc.getString("thumbnailUrl")?.ifBlank { null } ?: doc.getString("postUrl").orEmpty()
+                    val uname = doc.getString("username") ?: "Creator"
+                    val cap = doc.getString("caption").orEmpty()
+                    titleText = "@$uname on Social India"
+                    if (cap.isNotBlank()) subText = cap
+                }
+            }
+        } else if (parsed.first == "PROFILE" && parsed.second.isNotBlank()) {
+            titleText = "@${parsed.second.removePrefix("@")} on Social India"
+            subText = "Tap to view profile, reels & posts"
+        }
+    }
+
+    Surface(
+        onClick = {
+            when (parsed.first) {
+                "MEDIA" -> if (parsed.second.isNotBlank()) onOpenPostOrVideo(parsed.second)
+                "PROFILE" -> if (parsed.second.isNotBlank()) onOpenProfile(parsed.second)
+                else -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url))) }
+            }
+        },
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF141824),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.45f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF1F2638)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbUrl.isNotBlank()) {
+                    AsyncImage(model = thumbUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                } else {
+                    Icon(
+                        imageVector = if (parsed.first == "PROFILE") Icons.Default.Person else Icons.Default.PlayCircleFilled,
+                        contentDescription = null,
+                        tint = Color(0xFF00E5FF),
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(titleText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subText, color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Open in Social India ↗", color = Color(0xFF00E5FF), fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/**
+ * Instagram-style inline incoming typing bubble with 28dp peer avatar and
+ * 3 smoothly staggered bouncing wave dots inside a rounded grey pill.
+ */
+@Composable
+fun InstagramTypingBubbleRow(
+    otherUser: User,
+    modifier: Modifier = Modifier
+) {
+    val reducedMotion = com.example.ui.motion.rememberReducedMotionEnabled()
+    val transition = rememberInfiniteTransition(label = "ig_typing_wave")
+    val isDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val bubbleBg = if (isDark) Color(0xFF262626) else Color(0xFFEFEFF1)
+    val dotBaseColor = if (isDark) Color(0xFFD1D5DB) else Color(0xFF6B7280)
+
+    val dotOffsets = (0..2).map { index ->
+        if (reducedMotion) {
+            remember { mutableFloatStateOf(0f) }
+        } else {
+            transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 720, delayMillis = index * 140, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "typing_dot_$index"
+            )
+        }
+    }
+
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.Start
+    ) {
+        ChatUserAvatar(
+            userId = otherUser.id,
+            avatarUrl = otherUser.avatarUrl,
+            username = otherUser.username,
+            displayName = otherUser.displayName,
+            size = 28.dp,
+            enableStoryTap = false
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Surface(
+            shape = RoundedCornerShape(
+                topStart = 18.dp,
+                topEnd = 18.dp,
+                bottomEnd = 18.dp,
+                bottomStart = 6.dp
+            ),
+            color = bubbleBg
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                dotOffsets.forEach { phase ->
+                    val v = phase.value
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .graphicsLayer {
+                                translationY = -5f * v
+                                val s = 0.85f + (0.3f * v)
+                                scaleX = s
+                                scaleY = s
+                                alpha = 0.45f + (0.55f * v)
+                            }
+                            .clip(CircleShape)
+                            .background(dotBaseColor)
+                    )
+                }
+            }
+        }
+    }
+}

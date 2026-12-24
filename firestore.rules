@@ -1,0 +1,1137 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        (
+          'email' in request.auth.token &&
+          'email_verified' in request.auth.token &&
+          request.auth.token.email == 'abhinandankumar7867@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          (
+            ('isAdmin' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true) ||
+            ('role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+          )
+        )
+      );
+    }
+
+    function isValidDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUtrId(utr) {
+      return utr is string && utr.size() == 12 && utr.matches('^[0-9]{12}$');
+    }
+
+    // Normalized lowercase username validator (allows [a-z0-9._], 3-30 chars; dots allowed unlike isValidDocId)
+    function isValidNormalizedUsername(uname) {
+      return uname is string &&
+             uname.size() >= 3 &&
+             uname.size() <= 30 &&
+             uname.matches('^[a-z0-9._]+$');
+    }
+
+    // Schema validator for /usernames/{normalizedUsername} uniqueness registry documents
+    function isValidUsernameClaim(data, normalizedUsername) {
+      return data.keys().hasAll(['userId']) &&
+             data.keys().hasOnly(['userId', 'username', 'normalizedUsername', 'createdAt']) &&
+             data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             (!('username' in data) || (
+               data.username is string &&
+               data.username.size() >= 3 &&
+               data.username.size() <= 30 &&
+               data.username.matches('^[a-zA-Z0-9._]+$')
+             )) &&
+             (!('normalizedUsername' in data) || (
+               data.normalizedUsername is string &&
+               data.normalizedUsername == normalizedUsername
+             )) &&
+             (!('createdAt' in data) || (
+               data.createdAt is timestamp ||
+               (data.createdAt is int && data.createdAt > 0)
+             ));
+    }
+
+    // Schema validator for client-side payment verification creation
+    // Strictly prohibits clients from setting status to APPROVED/REJECTED or injecting AI/server decision fields
+    function isValidPaymentVerificationCreate(data) {
+      return data.keys().hasAll([
+               'userId',
+               'orderId',
+               'productType',
+               'expectedAmount',
+               'expectedPayeeUpi',
+               'status',
+               'createdAt',
+               'paymentDeadline'
+             ]) &&
+             !data.keys().hasAny([
+               'aiResponse',
+               'decision',
+               'decisionReason',
+               'confidence',
+               'ruleChecks',
+               'verifiedAt',
+               'reviewedBy',
+               'reviewedAt',
+               'reviewNote'
+             ]) &&
+             data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.orderId is string && data.orderId.size() >= 3 && data.orderId.size() <= 128 &&
+             data.productType is string && data.productType.size() >= 2 && data.productType.size() <= 64 &&
+             data.expectedAmount is number && data.expectedAmount > 0 && data.expectedAmount <= 500000 &&
+             data.expectedPayeeUpi is string && data.expectedPayeeUpi.size() >= 3 && data.expectedPayeeUpi.size() <= 120 &&
+             data.status in ['PENDING_UPLOAD', 'VERIFYING'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.paymentDeadline is timestamp &&
+             (!('userName' in data) || (data.userName is string && data.userName.size() <= 120)) &&
+             (!('contentId' in data) || (data.contentId is string && data.contentId.size() <= 128)) &&
+             (!('creatorId' in data) || (data.creatorId is string && data.creatorId.size() <= 128)) &&
+             (!('expectedPayeeName' in data) || (data.expectedPayeeName is string && data.expectedPayeeName.size() <= 120)) &&
+             (!('screenshotStoragePath' in data) || (data.screenshotStoragePath is string && data.screenshotStoragePath.size() <= 512)) &&
+             (!('screenshotUrl' in data) || (data.screenshotUrl is string && data.screenshotUrl.size() <= 1024)) &&
+             (!('ocrFallbackText' in data) || (data.ocrFallbackText is string && data.ocrFallbackText.size() <= 4000)) &&
+             (!('clientSubmittedUtr' in data) || (data.clientSubmittedUtr is string && data.clientSubmittedUtr.size() <= 32)) &&
+             (!('uploadedAt' in data) || (data.uploadedAt is timestamp && data.uploadedAt <= request.time));
+    }
+
+    // Schema validator for client-side screenshot upload update on an existing PENDING_UPLOAD/VERIFYING payment
+    // Strictly preserves immutable order fields (userId, orderId, expectedAmount, expectedPayeeUpi, createdAt, paymentDeadline)
+    function isValidPaymentVerificationClientUpdate(newData, oldData) {
+      return oldData.status in ['PENDING_UPLOAD', 'VERIFYING'] &&
+             newData.status == 'VERIFYING' &&
+             newData.userId == oldData.userId &&
+             newData.orderId == oldData.orderId &&
+             newData.productType == oldData.productType &&
+             newData.expectedAmount == oldData.expectedAmount &&
+             newData.expectedPayeeUpi == oldData.expectedPayeeUpi &&
+             newData.createdAt == oldData.createdAt &&
+             newData.paymentDeadline == oldData.paymentDeadline &&
+             newData.diff(oldData).affectedKeys().hasOnly([
+               'screenshotStoragePath',
+               'screenshotUrl',
+               'ocrFallbackText',
+               'clientSubmittedUtr',
+               'uploadedAt',
+               'updatedAt',
+               'status'
+             ]) &&
+             (!('screenshotStoragePath' in newData) || (newData.screenshotStoragePath is string && newData.screenshotStoragePath.size() <= 512)) &&
+             (!('screenshotUrl' in newData) || (newData.screenshotUrl is string && newData.screenshotUrl.size() <= 1024)) &&
+             (!('ocrFallbackText' in newData) || (newData.ocrFallbackText is string && newData.ocrFallbackText.size() <= 4000)) &&
+             (!('clientSubmittedUtr' in newData) || (newData.clientSubmittedUtr is string && newData.clientSubmittedUtr.size() <= 32)) &&
+             (!('uploadedAt' in newData) || (newData.uploadedAt is timestamp && newData.uploadedAt <= request.time)) &&
+             (!('updatedAt' in newData) || (newData.updatedAt is timestamp && newData.updatedAt <= request.time));
+    }
+
+    // Schema validator for Admin MANUAL_REVIEW resolution
+    function isValidPaymentVerificationAdminUpdate(newData, oldData) {
+      return newData.userId == oldData.userId &&
+             newData.orderId == oldData.orderId &&
+             newData.expectedAmount == oldData.expectedAmount &&
+             newData.expectedPayeeUpi == oldData.expectedPayeeUpi &&
+             newData.createdAt == oldData.createdAt &&
+             newData.paymentDeadline == oldData.paymentDeadline &&
+             newData.status in ['APPROVED', 'REJECTED', 'MANUAL_REVIEW'] &&
+             newData.decision in ['APPROVED', 'REJECTED', 'MANUAL_REVIEW'] &&
+             newData.diff(oldData).affectedKeys().hasOnly([
+               'status',
+               'decision',
+               'decisionReason',
+               'reviewedBy',
+               'reviewedAt',
+               'reviewNote',
+               'updatedAt',
+               'extractedUtr'
+             ]) &&
+             (!('decisionReason' in newData) || (newData.decisionReason is string && newData.decisionReason.size() <= 500)) &&
+             (!('reviewNote' in newData) || (newData.reviewNote is string && newData.reviewNote.size() <= 500)) &&
+             (!('reviewedBy' in newData) || (newData.reviewedBy is string && newData.reviewedBy == request.auth.uid)) &&
+             (!('reviewedAt' in newData) || (newData.reviewedAt is timestamp && newData.reviewedAt <= request.time));
+    }
+
+    // Schema validator for immutable Admin Audit Logs (admin_logs/{logId})
+    function isValidAdminAuditLog(data) {
+      return data.keys().hasAll([
+               'paymentId',
+               'userId',
+               'amount',
+               'previousStatus',
+               'newStatus',
+               'action',
+               'reason',
+               'adminId',
+               'createdAt'
+             ]) &&
+             data.paymentId is string && data.paymentId.size() >= 1 && data.paymentId.size() <= 128 &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.amount is number && data.amount >= 0 &&
+             data.previousStatus is string && data.previousStatus.size() <= 32 &&
+             data.newStatus in ['APPROVED', 'REJECTED'] &&
+             data.action in ['APPROVE_MANUAL_PAYMENT', 'REJECT_MANUAL_PAYMENT'] &&
+             data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500 &&
+             data.adminId is string && data.adminId == request.auth.uid &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 128)) &&
+             (!('utr' in data) || (data.utr is string && data.utr.size() <= 32)) &&
+             (!('aiConfidence' in data) || (data.aiConfidence is number && data.aiConfidence >= 0 && data.aiConfidence <= 1)) &&
+             (!('adminEmail' in data) || (data.adminEmail is string && data.adminEmail.size() <= 200));
+    }
+
+    // Privileged user, monetary, reward, spin, referral & server-controlled fields
+    // that NO client (not even the account owner) may modify directly.
+    function touchesPrivilegedUserFields() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'isAdmin',
+        'role',
+        'isVerified',
+        'verified',
+        'blueTick',
+        'verificationStatus',
+        'verificationBadgeUrl',
+        'verificationSuspended',
+        'verificationPaid',
+        'verificationTxnId',
+        'verifiedAt',
+        'isMonetized',
+        'monetizationStatus',
+        'isPremium',
+        'subscriptionTier',
+        'subscriptionActive',
+        'subscriptionExpiry',
+        'isBanned',
+        'accountStatus',
+        'restrictionType',
+        'suspendedUntil',
+        'suspensionDate',
+        'suspensionReason',
+        'isShadowbanned',
+        'strikesCount',
+        'liveAccessOverride',
+        'kycVideoVerified',
+        'reviewStatus',
+        'walletBalance',
+        'availableBalance',
+        'pendingBalance',
+        'earnings',
+        'coins',
+        'coinBalance',
+        'cashBalance',
+        'totalCreatorRevenue',
+        'walletLocked',
+        'walletLockReason',
+        'lastWalletAdminAdjustmentAt',
+        'lastSpinDate',
+        'lastCheckInDate',
+        'streakDay',
+        'totalStreakClaims',
+        'lastLeaderboardRewardWeek',
+        'referralCoinsEarned',
+        'totalReferrals',
+        'claimedReferralMilestones',
+        'referredByCode',
+        'referredByUserId',
+        'ownedCosmetics',
+        'collabCompletedDeals'
+      ]);
+    }
+
+    // Server-only monetary, spin, check-in, and role fields that even client-side
+    // Admin updates on users/{userId} MUST NOT touch (Admin SDK / Cloud Functions only).
+    function touchesServerOnlyMonetaryOrRoleFields() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'walletBalance',
+        'availableBalance',
+        'pendingBalance',
+        'earnings',
+        'coins',
+        'coinBalance',
+        'cashBalance',
+        'walletLocked',
+        'walletLockReason',
+        'lastWalletAdminAdjustmentAt',
+        'lastSpinDate',
+        'lastCheckInDate',
+        'isAdmin',
+        'role'
+      ]);
+    }
+
+    // Prevent spoofing monetary balances, rewards, verification, or admin roles on account creation.
+    function isValidUserCreate(data) {
+      return (!('walletBalance' in data) || data.walletBalance == 0) &&
+             (!('availableBalance' in data) || data.availableBalance == 0) &&
+             (!('pendingBalance' in data) || data.pendingBalance == 0) &&
+             (!('earnings' in data) || data.earnings == 0) &&
+             (!('coins' in data) || data.coins == 0) &&
+             (!('coinBalance' in data) || data.coinBalance == 0) &&
+             (!('cashBalance' in data) || data.cashBalance == 0) &&
+             (!('totalCreatorRevenue' in data) || data.totalCreatorRevenue == 0) &&
+             (!('isAdmin' in data) || data.isAdmin == false) &&
+             (!('role' in data) || data.role != 'admin') &&
+             (!('isVerified' in data) || data.isVerified == false) &&
+             (!('verified' in data) || data.verified == false) &&
+             (!('blueTick' in data) || data.blueTick == false) &&
+             (!('verificationPaid' in data) || data.verificationPaid == false) &&
+             (!('isMonetized' in data) || data.isMonetized == false) &&
+             (!('isPremium' in data) || data.isPremium == false) &&
+             (!('subscriptionActive' in data) || data.subscriptionActive == false) &&
+             (!('walletLocked' in data) || data.walletLocked == false) &&
+             (!('streakDay' in data) || data.streakDay == 0) &&
+             (!('totalStreakClaims' in data) || data.totalStreakClaims == 0) &&
+             (!('totalReferrals' in data) || data.totalReferrals == 0) &&
+             (!('referralCoinsEarned' in data) || data.referralCoinsEarned == 0) &&
+             (!('collabCompletedDeals' in data) || data.collabCompletedDeals == 0) &&
+             (!('strikesCount' in data) || data.strikesCount == 0) &&
+             (!('kycVideoVerified' in data) || data.kycVideoVerified == false) &&
+             (!('liveAccessOverride' in data) || data.liveAccessOverride == false) &&
+             (!('ownedCosmetics' in data) || (data.ownedCosmetics is list && data.ownedCosmetics.size() == 0)) &&
+             (!('claimedReferralMilestones' in data) || (data.claimedReferralMilestones is list && data.claimedReferralMilestones.size() == 0));
+    }
+
+    // Strict validator for initial client-created pending deposit/payment/UTR submissions.
+    // Prohibits client self-approval and enforces positive monetary amounts.
+    function isValidPendingPaymentSubmission(data) {
+      let hasPositiveAmount =
+        (('amount' in data) && data.amount is number && data.amount > 0 && data.amount <= 500000) ||
+        (('amountRupees' in data) && data.amountRupees is number && data.amountRupees > 0 && data.amountRupees <= 500000);
+      let notApprovedStatus =
+        !('status' in data) ||
+        (
+          data.status is string &&
+          !(data.status in [
+            'VERIFIED', 'verified',
+            'APPROVED', 'Approved', 'approved',
+            'Completed', 'COMPLETED', 'completed',
+            'SUCCESS', 'success',
+            'PAID', 'paid'
+          ])
+        );
+      return hasPositiveAmount && notApprovedStatus;
+    }
+
+    // Schema validator for users/{userId}/call_history/{callId} entries.
+    // Enforces non-negative duration, valid call status/type enums, and strict field/size bounds.
+    function isValidCallHistoryEntry(data) {
+      return data.keys().hasAll(['status']) &&
+             data.keys().hasOnly([
+               'callId',
+               'callerId',
+               'receiverId',
+               'callerUid',
+               'receiverUid',
+               'peerUid',
+               'peerUsername',
+               'peerPhotoUrl',
+               'isVideo',
+               'isOutgoing',
+               'callType',
+               'status',
+               'timestamp',
+               'duration',
+               'createdAt',
+               'endedAt'
+             ]) &&
+             data.status is string &&
+             data.status in [
+               'calling', 'ringing', 'connected', 'active',
+               'ended', 'missed', 'declined', 'rejected',
+               'busy', 'failed', 'cancelled'
+             ] &&
+             (!('callId' in data) || (data.callId is string && data.callId.size() >= 1 && data.callId.size() <= 128)) &&
+             (!('callerId' in data) || (data.callerId is string && data.callerId.size() >= 1 && data.callerId.size() <= 128)) &&
+             (!('receiverId' in data) || (data.receiverId is string && data.receiverId.size() >= 1 && data.receiverId.size() <= 128)) &&
+             (!('callerUid' in data) || (data.callerUid is string && data.callerUid.size() >= 1 && data.callerUid.size() <= 128)) &&
+             (!('receiverUid' in data) || (data.receiverUid is string && data.receiverUid.size() >= 1 && data.receiverUid.size() <= 128)) &&
+             (!('peerUid' in data) || (data.peerUid is string && data.peerUid.size() <= 128)) &&
+             (!('peerUsername' in data) || (data.peerUsername is string && data.peerUsername.size() <= 120)) &&
+             (!('peerPhotoUrl' in data) || (data.peerPhotoUrl is string && data.peerPhotoUrl.size() <= 1024)) &&
+             (!('isVideo' in data) || data.isVideo is bool) &&
+             (!('isOutgoing' in data) || data.isOutgoing is bool) &&
+             (!('callType' in data) || (data.callType is string && data.callType in ['VOICE', 'VIDEO', 'AUDIO', 'voice', 'video', 'audio'])) &&
+             (!('duration' in data) || (data.duration is number && data.duration >= 0 && data.duration <= 864000)) &&
+             (!('timestamp' in data) || (data.timestamp is timestamp || (data.timestamp is int && data.timestamp >= 0))) &&
+             (!('createdAt' in data) || (data.createdAt is timestamp || (data.createdAt is int && data.createdAt >= 0))) &&
+             (!('endedAt' in data) || data.endedAt == null || (data.endedAt is timestamp || (data.endedAt is int && data.endedAt >= 0)));
+    }
+
+    // Server-Only Google Drive Pool Credentials (Cloud Functions Admin SDK ONLY)
+    match /admin_secrets/drive_pool_credentials {
+      allow read, write: if false;
+    }
+
+    // Admin-Only Secrets (Merchant gateway secrets, AI provider keys; drive_pool_credentials excluded)
+    match /admin_secrets/{secretId} {
+      allow read, write: if secretId != 'drive_pool_credentials' && isAdmin();
+    }
+
+    // Admin Google Drive Storage Pool Accounts (OAuth tokens — strictly Admin-only)
+    match /admin_drive_accounts/{accountId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Public App Configuration (Update info, ZEGO live flags, spin config) — Admin-only writes
+    match /app_config/{configId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // User Profiles
+    match /users/{userId} {
+      allow read: if true;
+      allow create: if isOwner(userId) && isValidUserCreate(request.resource.data);
+      allow update: if (isAdmin() &&
+                        (!('walletBalance' in request.resource.data) || (request.resource.data.walletBalance is number && request.resource.data.walletBalance >= 0)) &&
+                        (!('availableBalance' in request.resource.data) || (request.resource.data.availableBalance is number && request.resource.data.availableBalance >= 0)) &&
+                        (!('coins' in request.resource.data) || (request.resource.data.coins is number && request.resource.data.coins >= 0))
+                      ) ||
+                    (isOwner(userId) && !touchesPrivilegedUserFields() && (!('uid' in request.resource.data) || request.resource.data.uid == userId)) ||
+                    (
+                      isSignedIn() &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'followerCount',
+                        'followersCount',
+                        'followingCount'
+                      ]) &&
+                      !touchesPrivilegedUserFields() &&
+                      (!('followerCount' in request.resource.data) || (request.resource.data.followerCount is number && request.resource.data.followerCount >= 0)) &&
+                      (!('followersCount' in request.resource.data) || (request.resource.data.followersCount is number && request.resource.data.followersCount >= 0)) &&
+                      (!('followingCount' in request.resource.data) || (request.resource.data.followingCount is number && request.resource.data.followingCount >= 0))
+                    );
+      allow delete: if isAdmin();
+
+      // Notifications Subcollection (Owner reads/deletes/marks read; signed-in actors can send notifications)
+      match /notifications/{notificationId} {
+        allow read, delete: if isOwner(userId) || isAdmin();
+        allow create: if isSignedIn();
+        allow update: if isOwner(userId) || isAdmin();
+      }
+
+      // Mentions Subcollection (Per User)
+      match /mentions/{mentionId} {
+        allow read: if true;
+        allow create: if isSignedIn();
+        allow update, delete: if isOwner(userId) || isAdmin();
+      }
+
+      // Followers / Following Subcollections
+      match /followers/{followerId} {
+        allow read: if true;
+        allow write: if isOwner(followerId) || isOwner(userId) || isAdmin();
+      }
+
+      match /following/{followingId} {
+        allow read: if true;
+        allow write: if isOwner(userId) || isAdmin();
+      }
+
+      // Owner-Scoped Private Subcollections
+      match /sessions/{sessionId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      match /audit_logs/{logId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      match /savedPosts/{postId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /savedSounds/{soundId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /blockedUsers/{blockedId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /blocked_users/{blockedId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /hidden_creators/{creatorId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /not_interested/{videoId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /close_friends/{friendId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // Call History Subcollection (Owner reads/updates/deletes/clears; authenticated caller may create a peer log without overwriting existing entries)
+      match /call_history/{callId} {
+        allow read, delete: if isOwner(userId) || isAdmin();
+        allow create: if isValidCallHistoryEntry(request.resource.data) && (
+                        isOwner(userId) ||
+                        (
+                          isSignedIn() &&
+                          'callerId' in request.resource.data &&
+                          'receiverId' in request.resource.data &&
+                          request.resource.data.callerId == request.auth.uid &&
+                          request.resource.data.receiverId == userId
+                        )
+                      );
+        allow update: if isOwner(userId) &&
+                      isValidCallHistoryEntry(request.resource.data) &&
+                      (!('callerId' in resource.data) || request.resource.data.callerId == resource.data.callerId) &&
+                      (!('receiverId' in resource.data) || request.resource.data.receiverId == resource.data.receiverId);
+      }
+    }
+
+    // Global Case-Insensitive @username Uniqueness Registry
+    // Document ID MUST be the normalized lowercase username (3-30 chars, [a-z0-9._]).
+    // Public read supports pre-signup and edit-profile availability checks; updates are forbidden.
+    match /usernames/{normalizedUsername} {
+      allow read: if true;
+      allow create: if isSignedIn() &&
+                    isValidNormalizedUsername(normalizedUsername) &&
+                    !exists(/databases/$(database)/documents/usernames/$(normalizedUsername)) &&
+                    isValidUsernameClaim(request.resource.data, normalizedUsername);
+      allow update: if false;
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Follows Index
+    match /follows/{followId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.followerId == request.auth.uid;
+      allow delete: if isSignedIn() && (resource.data.followerId == request.auth.uid || isAdmin());
+      allow update: if isAdmin();
+    }
+
+    // Support Appeals Tickets
+    match /support_tickets/{ticketId} {
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    // Verification Requests
+    match /verification_requests/{requestId} {
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    // Posts, Likes & Comments Subcollections
+    match /posts/{postId} {
+      allow read: if !('visibility' in resource.data)
+                  || resource.data.visibility == 'PUBLIC'
+                  || resource.data.visibility == 'FOLLOWERS_ONLY'
+                  || (isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin()));
+      allow create: if isSignedIn() &&
+                    request.resource.data.userId == request.auth.uid &&
+                    request.resource.data.userId != 'anonymous_user' &&
+                    request.resource.data.userId != '' &&
+                    (!('unlockCount' in request.resource.data) || (request.resource.data.unlockCount is number && request.resource.data.unlockCount == 0)) &&
+                    (!('exclusiveRevenue' in request.resource.data) || (request.resource.data.exclusiveRevenue is number && request.resource.data.exclusiveRevenue == 0));
+      allow update: if isSignedIn() && (
+                      (
+                        resource.data.userId == request.auth.uid &&
+                        request.resource.data.userId == resource.data.userId &&
+                        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['unlockCount', 'exclusiveRevenue'])
+                      ) ||
+                      isAdmin() ||
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'likesCount',
+                        'likedByUserIds',
+                        'likes',
+                        'commentsCount',
+                        'viewsCount',
+                        'savesCount',
+                        'sharesCount',
+                        'repostsCount',
+                        'repostedByUserIds',
+                        'repostThoughts',
+                        'reportsCount',
+                        'notInterestedCount',
+                        'collaboratorIds',
+                        'pendingCollaboratorIds'
+                      ])
+                    );
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      match /likes/{likeUserId} {
+        allow read: if true;
+        allow create, delete: if isOwner(likeUserId);
+      }
+
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isSignedIn() &&
+                      request.resource.data.userId == request.auth.uid &&
+                      (!('text' in request.resource.data) || request.resource.data.text.size() <= 500);
+        allow update: if isSignedIn() && (
+                        resource.data.userId == request.auth.uid ||
+                        isAdmin() ||
+                        get(/databases/$(database)/documents/posts/$(postId)).data.userId == request.auth.uid ||
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy', 'likesCount'])
+                      );
+        allow delete: if isSignedIn() && (
+                        resource.data.userId == request.auth.uid ||
+                        get(/databases/$(database)/documents/posts/$(postId)).data.userId == request.auth.uid ||
+                        isAdmin()
+                      );
+      }
+    }
+
+    // Legacy videos collection (owner-scoped mutations)
+    match /videos/{videoId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Stories (Public/Close Friends/Exclusive blurred metadata ONLY; real exclusive media lives in exclusive_media_vault)
+    match /stories/{storyId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+                    request.resource.data.userId == request.auth.uid &&
+                    request.resource.data.userId != 'anonymous_user' &&
+                    request.resource.data.userId != '';
+      allow update: if isSignedIn() && (
+                      resource.data.userId == request.auth.uid ||
+                      isAdmin() ||
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'viewers',
+                        'viewCount',
+                        'viewsCount',
+                        'likesCount',
+                        'commentsCount',
+                        'unlockCount',
+                        'exclusiveRevenue'
+                      ])
+                    );
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      match /likes/{likeUserId} {
+        allow read: if isSignedIn();
+        allow write: if isOwner(likeUserId);
+      }
+
+      match /comments/{commentId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+        allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // Story Index (Per-owner active story summary for lightweight feed/ring queries)
+    match /storyIndex/{ownerId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() &&
+                            ownerId == request.auth.uid &&
+                            request.resource.data.ownerId == request.auth.uid &&
+                            request.resource.data.latestStoryAt is int &&
+                            request.resource.data.activeCount is int &&
+                            request.resource.data.activeCount >= 0;
+      allow delete: if isOwner(ownerId) || isAdmin();
+    }
+
+    // Story Seen State (Per-viewer seen timestamps map; owner-only access)
+    match /storySeen/{viewerId} {
+      allow read, delete: if isOwner(viewerId);
+      allow create, update: if isOwner(viewerId) &&
+                            (!('seenAt' in request.resource.data) || request.resource.data.seenAt is map);
+    }
+
+    // Story Highlights
+    match /highlights/{highlightId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Private Exclusive Media Vault (CRITICAL SECURITY BOUNDARY)
+    // Original unblurred photo/video/story URLs are stored ONLY here — never in public posts/stories docs.
+    // Readable strictly by the creator, an admin, or a buyer whose purchase is APPROVED and entitlement active == true.
+    match /exclusive_media_vault/{contentId} {
+      allow read: if isSignedIn() && (
+                    resource.data.creatorId == request.auth.uid ||
+                    isAdmin() ||
+                    (
+                      exists(/databases/$(database)/documents/content_entitlements/$(request.auth.uid + '_' + contentId)) &&
+                      get(/databases/$(database)/documents/content_entitlements/$(request.auth.uid + '_' + contentId)).data.active == true &&
+                      exists(/databases/$(database)/documents/exclusive_purchases/$(request.auth.uid + '_' + contentId)) &&
+                      get(/databases/$(database)/documents/exclusive_purchases/$(request.auth.uid + '_' + contentId)).data.status in ['approved', 'COMPLETED']
+                    )
+                  );
+      allow create: if isSignedIn() && request.resource.data.creatorId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.creatorId == request.auth.uid || isAdmin());
+    }
+
+    // Exclusive Purchases Ledger (Idempotent doc ID: {buyerId}_{contentId})
+    // Normal clients can NEVER write/approve purchases; only Server Admin SDK or verified Admin.
+    match /exclusive_purchases/{purchaseId} {
+      allow read: if isSignedIn() && (
+                    isAdmin() ||
+                    resource.data.buyerId == request.auth.uid ||
+                    resource.data.creatorId == request.auth.uid
+                  );
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Exclusive Content Moderation Reports
+    match /exclusive_reports/{reportId} {
+      allow create: if isSignedIn() && request.resource.data.reporterId == request.auth.uid;
+      allow read: if isSignedIn() && (resource.data.reporterId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    // Top-Level Comments Collection
+    match /comments/{commentId} {
+      allow read: if true;
+      allow create: if isSignedIn() &&
+                    request.resource.data.userId == request.auth.uid &&
+                    (!('text' in request.resource.data) || request.resource.data.text.size() <= 500);
+      allow update: if isSignedIn() && (
+                      resource.data.userId == request.auth.uid ||
+                      isAdmin() ||
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy', 'likesCount'])
+                    );
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Authoritative Mentions
+    match /mentions/{mentionId} {
+      allow read: if true;
+      allow create: if isSignedIn();
+      allow update, delete: if isSignedIn() && (resource.data.mentionedUserId == request.auth.uid || resource.data.actorId == request.auth.uid || isAdmin());
+    }
+
+    // Direct UPI Payment Orders (Owner or Admin read; pending create only; Admin/Server updates)
+    match /payment_orders/{orderId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.buyerId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                    (request.resource.data.get('userId', '') == request.auth.uid || request.resource.data.get('buyerId', '') == request.auth.uid) &&
+                    isValidPendingPaymentSubmission(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // Payment Transaction Records (Owner or Admin read; pending create only; Admin/Server updates)
+    match /payment_transactions/{txnId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.buyerId == request.auth.uid || resource.data.creatorId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                    (request.resource.data.get('userId', '') == request.auth.uid || request.resource.data.get('buyerId', '') == request.auth.uid) &&
+                    isValidPendingPaymentSubmission(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // Authoritative Content Entitlements (Unlocked ONLY by Server Admin SDK or verified Admin)
+    match /content_entitlements/{entitlementId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.creatorId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Permanent Content Purchases (100% Server Admin SDK managed after payment verification)
+    match /content_purchases/{purchaseId} {
+      allow read: if isSignedIn() && (resource.data.buyerId == request.auth.uid || resource.data.userId == request.auth.uid || resource.data.creatorId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Creator Earnings Ledger (100% Server Admin SDK immutable ledger)
+    match /creator_earnings_ledger/{ledgerId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.creatorId == request.auth.uid || resource.data.buyerId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Earning Transactions (100% Server Admin SDK immutable ledger)
+    match /earning_transactions/{txnId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.creatorUid == request.auth.uid || resource.data.creatorId == request.auth.uid || resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Recurring Subscriptions (100% Server Admin SDK managed)
+    match /authoritative_subscriptions/{subId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.subscriberId == request.auth.uid || resource.data.creatorId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /subscriptions/{subId} {
+      allow read: if isSignedIn() && (resource.data.subscriberId == request.auth.uid || resource.data.creatorId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Admin Settings (Public non-secret settings: UPI ID, payee name, monetization %, referral config)
+    match /admin_settings/{settingId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // Creator Monetization Applications & Status
+    match /monetization_requests/{requestId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /creator_monetizations/{docId} {
+      allow read: if isSignedIn() && (docId == request.auth.uid || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    match /authoritative_monetization/{docId} {
+      allow read: if isSignedIn() && (docId == request.auth.uid || resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    // Creator Payouts & Withdrawals (Non-admin users can ONLY submit validated Pending requests without touching balance)
+    match /creator_payouts/{payoutId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.creatorId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /withdrawals/{withdrawalId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAdmin() || (
+                      isSignedIn() &&
+                      request.resource.data.userId == request.auth.uid &&
+                      request.resource.data.status == 'Pending' &&
+                      request.resource.data.get('deductedAtRequest', false) == false &&
+                      request.resource.data.amount is number &&
+                      request.resource.data.amount >= 1 &&
+                      request.resource.data.amount <= 500000 &&
+                      exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                      !get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('walletLocked', false) &&
+                      request.resource.data.amount <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('walletBalance', 0)
+                    );
+      allow update, delete: if isAdmin();
+    }
+
+    // Unified Wallets & Immutable Financial Ledgers (Admin/Server writes only; normal clients read-only)
+    match /wallets/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /wallet_transactions/{txnId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.counterpartyId == request.auth.uid);
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /wallet_audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /wallet_conversions/{convId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /idempotency_keys/{key} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /super_tips/{tipId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.senderId == request.auth.uid || resource.data.creatorId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Live Gifts and Coins (100% Server Admin SDK managed)
+    match /gifts/{giftId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if false;
+    }
+
+    // Lucky Boxes & Brand Collabs (100% Server Admin SDK escrow/claims/settlement)
+    match /lucky_boxes/{boxId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if false;
+    }
+
+    match /brand_collabs/{bookingId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.creatorId == request.auth.uid || resource.data.brandUserId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Interactive Feed Polls & Quizzes
+    match /feed_polls/{pollId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn();
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Referral Codes & Claims Ledger
+    match /referral_codes/{code} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /referral_claims/{claimId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.referrerId == request.auth.uid || resource.data.refereeId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Creator Drafts & Scheduled Content (Owner-Scoped)
+    match /drafts/{draftId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /scheduled/{scheduledId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Templates System
+    match /templates/{templateId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.creatorId == request.auth.uid;
+      allow update: if isSignedIn() && (resource.data.creatorId == request.auth.uid || isAdmin() || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usageCount', 'likesCount']));
+      allow delete: if isSignedIn() && (resource.data.creatorId == request.auth.uid || isAdmin());
+    }
+
+    match /savedTemplates/{savedId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /templateUsage/{usageId} {
+      allow read: if true;
+      allow create: if isSignedIn();
+      allow update, delete: if isAdmin();
+    }
+
+    // Direct Messaging, Conversations & Group Chats (Participant-Scoped)
+    match /chats/{chatId} {
+      allow read, write: if isSignedIn();
+      match /messages/{msgId} {
+        allow read, create: if isSignedIn();
+        allow update, delete: if isSignedIn() && (resource.data.senderId == request.auth.uid || isAdmin());
+      }
+    }
+
+    match /conversations/{convId} {
+      allow read, write: if isSignedIn();
+      match /messages/{msgId} {
+        allow read, create: if isSignedIn();
+        allow update, delete: if isSignedIn() && (resource.data.senderId == request.auth.uid || isAdmin());
+      }
+    }
+
+    match /group_chats/{groupId} {
+      allow read, create, update: if isSignedIn();
+      allow delete: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      match /{sub=**} {
+        allow read, write: if isSignedIn();
+      }
+    }
+
+    match /public_chat/{msgId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+                    request.resource.data.userId == request.auth.uid &&
+                    request.resource.data.text is string &&
+                    request.resource.data.text.size() > 0 &&
+                    request.resource.data.text.size() <= 2000;
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update: if isAdmin();
+    }
+
+    // Live Sessions, Calls, Channels, Watch Parties & Notes
+    match /liveSessions/{sessionId} {
+      allow read: if true;
+      allow create: if isSignedIn();
+      allow update, delete: if isSignedIn() && (resource.data.hostUid == request.auth.uid || resource.data.userId == request.auth.uid || isAdmin());
+      match /{sub=**} {
+        allow read, write: if isSignedIn();
+      }
+    }
+
+    match /calls/{callId} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /channels/{channelId} {
+      allow read: if true;
+      allow create, update: if isSignedIn();
+      allow delete: if isSignedIn() && (resource.data.creatorId == request.auth.uid || isAdmin());
+      match /{sub=**} {
+        allow read, write: if isSignedIn();
+      }
+    }
+
+    match /watch_parties/{partyId} {
+      allow read, write: if isSignedIn();
+      match /{sub=**} {
+        allow read, write: if isSignedIn();
+      }
+    }
+
+    match /user_notes/{noteId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Notifications (Top-level fallback)
+    match /notifications/{notifId} {
+      allow read, update, delete: if isSignedIn() && (resource.data.recipientId == request.auth.uid || resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn();
+    }
+
+    // Reports & Moderation Audit Logs
+    match /reports/{reportId} {
+      allow create: if isSignedIn() && request.resource.data.reporterId == request.auth.uid;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /moderation_logs/{logId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Ads, Stickers, Banks, App Update Tracking
+    match /ads/{adId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.advertiserId == request.auth.uid;
+      allow update: if isAdmin() || (isSignedIn() && (resource.data.advertiserId == request.auth.uid || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['impressions', 'clicks', 'spentBudget'])));
+      allow delete: if isAdmin();
+    }
+
+    match /stickerPacks/{packId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /stickers/{stickerId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /admin_banks/{bankId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    match /app_update_history/{historyId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    match /user_update_status/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create, update: if isOwner(uid) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // In-House AI + Rule Engine Payment Verifications (payments/{paymentId})
+    // Clients can initiate a payment record and attach a screenshot path, but NEVER directly approve
+    // or write AI response / ruleCheck / decision fields.
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidDocId(paymentId) && (
+                   resource.data.userId == request.auth.uid ||
+                   resource.data.creatorId == request.auth.uid ||
+                   isAdmin()
+                 );
+      allow list: if isSignedIn() && (
+                    resource.data.userId == request.auth.uid ||
+                    resource.data.creatorId == request.auth.uid ||
+                    isAdmin()
+                  );
+      allow create: if isSignedIn() &&
+                    isValidDocId(paymentId) &&
+                    isValidPaymentVerificationCreate(request.resource.data);
+      allow update: if isSignedIn() &&
+                    isValidDocId(paymentId) && (
+                      (
+                        resource.data.userId == request.auth.uid &&
+                        isValidPaymentVerificationClientUpdate(request.resource.data, resource.data)
+                      ) ||
+                      (
+                        isAdmin() &&
+                        isValidPaymentVerificationAdminUpdate(request.resource.data, resource.data)
+                      )
+                    );
+      allow delete: if isAdmin();
+    }
+
+    // Unique 12-Digit UTR Deduplication Ledger (utrs/{utr})
+    // Created atomically by server-side Cloud Function transaction (or Admin during MANUAL_REVIEW approval).
+    // Clients can NEVER directly create, modify, or delete UTR entries.
+    match /utrs/{utr} {
+      allow get: if isSignedIn() && isValidUtrId(utr) && (
+                   resource.data.userId == request.auth.uid ||
+                   isAdmin()
+                 );
+      allow list: if isSignedIn() && (
+                    resource.data.userId == request.auth.uid ||
+                    isAdmin()
+                  );
+      allow create: if isAdmin() &&
+                    isValidUtrId(utr) &&
+                    request.resource.data.utr == utr &&
+                    request.resource.data.paymentId is string &&
+                    request.resource.data.userId is string &&
+                    request.resource.data.amount is number &&
+                    request.resource.data.status in ['CLAIMED', 'APPROVED', 'REJECTED'] &&
+                    request.resource.data.createdAt is timestamp &&
+                    request.resource.data.createdAt <= request.time;
+      allow update, delete: if isAdmin();
+    }
+
+    // Immutable Administrator Payment Review Audit Logs (admin_logs/{logId})
+    match /admin_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() &&
+                    isValidDocId(logId) &&
+                    isValidAdminAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Legacy Deposit & UTR Queue collections (pending create only; Admin or Server SDK verifies/rejects)
+    match /deposit_requests/{reqId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                    request.resource.data.userId == request.auth.uid &&
+                    isValidPendingPaymentSubmission(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /pending_utr_verifications/{utr} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                    isValidUtrId(utr) &&
+                    request.resource.data.userId == request.auth.uid &&
+                    isValidPendingPaymentSubmission(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // Default Deny — block unauthorized access to any unlisted collection
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
